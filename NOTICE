@@ -1,0 +1,6 @@
+Tenon relay
+
+Paseo (https://github.com/getpaseo/paseo)
+Copyright (c) 2025-present Mohamed Boudra
+Apache License, Version 2.0 (see LICENSE).
+src/route-auth.ts is adapted from packages/relay/src/route-auth.ts.

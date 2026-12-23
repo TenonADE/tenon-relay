@@ -1,0 +1,221 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import { CloseCode, MAX_MESSAGE_BYTES, PROTOCOL, type ControlMessage } from "./protocol.js";
+import { deriveRouteId } from "./route-auth.js";
+
+export interface RelayOptions {
+  accessToken: string;
+  host: string;
+  port: number;
+  /** 从 X-Forwarded-For 的最后一项取客户端 IP，只能在反向代理后面开启。 */
+  trustProxy: boolean;
+  connectionsPerRoute: number;
+  connectsPerMinute: number;
+  /** 以下默认值是协议的一部分，只有测试会改。 */
+  pairTimeoutMs?: number;
+  heartbeatMs?: number;
+  log?(event: string, fields?: object): void;
+}
+
+/** 对端待发数据超过这个量就暂停读取。 */
+const MAX_BACKLOG_BYTES = 256 * 1024;
+const SHUTDOWN_GRACE_MS = 3000;
+
+function writeLog(event: string, fields?: object) {
+  console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
+}
+
+function send(ws: WebSocket, message: ControlMessage) {
+  ws.send(JSON.stringify(message));
+}
+
+/** 单向转发。from 断开后，已收到的消息先发完再关闭 to。 */
+function forward(from: WebSocket, to: WebSocket) {
+  from.on("message", (data, binary) => {
+    if (from.readyState !== WebSocket.OPEN || to.readyState !== WebSocket.OPEN) return;
+    if (!binary) return from.close(CloseCode.BinaryOnly, "binary messages only");
+    to.send(data, { binary: true }, () => {
+      if (from.isPaused && to.bufferedAmount <= MAX_BACKLOG_BYTES) from.resume();
+    });
+    if (to.bufferedAmount > MAX_BACKLOG_BYTES) from.pause();
+  });
+  from.once("close", () => {
+    to.resume(); // 暂停中的连接读不到对方的关闭帧。
+    to.close(CloseCode.PeerClosed, "peer closed");
+  });
+}
+
+export async function startRelay(options: RelayOptions) {
+  const { pairTimeoutMs = 10_000, heartbeatMs = 30_000, log = writeLog } = options;
+  const hosts = new Map<string, { ws: WebSocket; alive: boolean }>();
+  /** 等待主机接通的客户端。调用后完成它的 WebSocket 升级，客户端已断开时返回 undefined。 */
+  const waiting = new Map<string, () => WebSocket | undefined>();
+  const clientCounts = new Map<string, number>();
+  const attempts = new Map<string, number>();
+  const sha256 = (text: string) => createHash("sha256").update(text).digest();
+  const tokenHash = sha256(options.accessToken);
+
+  const server = createServer({ keepAlive: true, keepAliveInitialDelay: 30_000 }, (req, res) => {
+    const healthy = req.url === "/healthz";
+    res.writeHead(healthy ? 200 : 404).end(healthy ? "ok\n" : "");
+  });
+  const wss = new WebSocketServer({
+    noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false,
+    // 版本不符时也要选一个，否则浏览器直接判定握手失败，读不到关闭码。
+    handleProtocols: offered => offered.has(PROTOCOL) ? PROTOCOL : [...offered][0]!,
+  });
+
+  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+    let ws: WebSocket | undefined;
+    // 回调同步执行。请求不合法或 socket 已断开时，ws 自行结束连接，不回调。
+    wss.handleUpgrade(req, socket, head, opened => { ws = opened; });
+    ws?.on("error", () => {}); // 出错后 ws 会接着触发 close。
+    return ws;
+  }
+
+  function register(ws: WebSocket, routeId: string) {
+    const host = { ws, alive: true };
+    const replaced = hosts.get(routeId);
+    hosts.set(routeId, host);
+    replaced?.ws.close(CloseCode.Replaced, "replaced");
+    ws.on("pong", () => { host.alive = true; });
+    ws.once("close", code => {
+      if (hosts.get(routeId) === host) hosts.delete(routeId);
+      log("host closed", { route: routeId.slice(0, 9), code });
+    });
+    send(ws, { type: "registered" });
+    log("host registered", { route: routeId.slice(0, 9), replaced: !!replaced });
+  }
+
+  /** 主机接通前不回应升级请求，客户端此时发不出消息，也就没有数据要缓存。 */
+  function wait(req: IncomingMessage, socket: Duplex, head: Buffer, host: WebSocket, routeId: string) {
+    clientCounts.set(routeId, (clientCounts.get(routeId) ?? 0) + 1);
+    const connectionId = randomBytes(32).toString("base64url");
+    const drop = () => { socket.destroy(); };
+    function stop() {
+      clearTimeout(timer);
+      waiting.delete(connectionId);
+      socket.off("data", drop).off("end", drop);
+    }
+    function accept() {
+      stop();
+      return upgrade(req, socket, head);
+    }
+    const timer = setTimeout(() => {
+      log("host timeout", { route: routeId.slice(0, 9) });
+      accept()?.close(CloseCode.HostTimeout, "host did not connect");
+    }, pairTimeoutMs);
+    // 保持读取才能发现客户端断开。升级完成前就发数据的不是合规客户端。
+    socket.on("data", drop).on("end", drop);
+    socket.once("close", () => {
+      stop();
+      const left = clientCounts.get(routeId)! - 1;
+      if (left) clientCounts.set(routeId, left);
+      else clientCounts.delete(routeId);
+      log("client closed", { route: routeId.slice(0, 9) });
+    });
+    waiting.set(connectionId, accept);
+    send(host, { type: "incoming", connectionId });
+    log("client waiting", { route: routeId.slice(0, 9) });
+  }
+
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    if (!server.listening) return socket.destroy();
+    const path = req.url;
+    if (path !== "/host" && path !== "/data" && path !== "/client") {
+      return socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    }
+    const [version, id = ""] = (req.headers["sec-websocket-protocol"] ?? "").split(",").map(item => item.trim());
+
+    // 有效的连接 ID 来自已认证的控制连接，不计入建连频率，免得手机重连拖累主机。
+    const accept = version === PROTOCOL && path === "/data" ? waiting.get(id) : undefined;
+    if (accept) {
+      const client = accept();
+      const host = upgrade(req, socket, head);
+      if (client && host) {
+        forward(client, host);
+        forward(host, client);
+      } else {
+        (client ?? host)?.close(CloseCode.PeerClosed, "peer closed");
+      }
+      return;
+    }
+
+    const forwarded = options.trustProxy && req.headers["x-forwarded-for"];
+    const ip = forwarded ? String(forwarded).split(",").at(-1)!.trim() : req.socket.remoteAddress ?? "";
+    function reject(code: number, reason: string) {
+      log("rejected", { path, code, reason, ip });
+      upgrade(req, socket, head)?.close(code, reason);
+    }
+
+    const count = (attempts.get(ip) ?? 0) + 1;
+    attempts.set(ip, count);
+    if (count > options.connectsPerMinute) {
+      if (count === options.connectsPerMinute + 1) log("rate limited", { ip }); // 每分钟只记一次，避免刷日志。
+      upgrade(req, socket, head)?.close(CloseCode.RateLimited, "too many connection attempts");
+      return;
+    }
+    if (version !== PROTOCOL) return reject(CloseCode.UnsupportedVersion, "unsupported relay protocol");
+    if (path === "/data") return reject(CloseCode.InvalidConnectionId, "unknown, expired or used connection id");
+
+    if (path === "/host") {
+      const [, token, secret] = /^Tenon-Relay token="([^"]+)", secret="([^"]+)"$/.exec(req.headers.authorization ?? "") ?? [];
+      if (!token || !secret || !timingSafeEqual(sha256(token), tokenHash)) {
+        return reject(CloseCode.Unauthorized, "invalid access token");
+      }
+      if (deriveRouteId(secret) !== id) return reject(CloseCode.RouteDenied, "route secret does not match");
+      const ws = upgrade(req, socket, head);
+      if (ws) register(ws, id);
+      return;
+    }
+
+    const host = hosts.get(id);
+    if (!host) return reject(CloseCode.HostOffline, "host offline");
+    if ((clientCounts.get(id) ?? 0) >= options.connectionsPerRoute) return reject(CloseCode.RouteFull, "too many connections");
+    wait(req, socket, head, host.ws, id);
+  });
+
+  server.listen(options.port, options.host);
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  log("listening", { host: options.host, port });
+
+  const heartbeat = setInterval(() => {
+    for (const host of hosts.values()) {
+      if (!host.alive) {
+        host.ws.terminate();
+        continue;
+      }
+      host.alive = false;
+      host.ws.ping();
+    }
+  }, heartbeatMs);
+  const attemptsReset = setInterval(() => attempts.clear(), 60_000);
+
+  let closing: Promise<void> | undefined;
+  async function shutdown() {
+    log("shutting down");
+    clearInterval(heartbeat);
+    clearInterval(attemptsReset);
+    const closed = once(server, "close");
+    server.close();
+    for (const accept of waiting.values()) accept();
+    for (const ws of wss.clients) {
+      ws.resume();
+      ws.close(CloseCode.ShuttingDown, "relay shutting down");
+    }
+    const force = setTimeout(() => {
+      server.closeAllConnections();
+      for (const ws of wss.clients) ws.terminate();
+    }, SHUTDOWN_GRACE_MS);
+    await closed;
+    clearTimeout(force);
+  }
+
+  return { port, close: () => closing ??= shutdown() };
+}

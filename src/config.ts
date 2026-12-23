@@ -1,0 +1,23 @@
+import type { RelayOptions } from "./relay.js";
+
+export function readConfig(env: NodeJS.ProcessEnv): RelayOptions {
+  function integer(name: string, fallback: number, min: number, max: number) {
+    const value = Number(env[name] || fallback);
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
+    return value;
+  }
+  const accessToken = env.TENON_RELAY_ACCESS_TOKEN ?? "";
+  if (!/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
+    throw new Error("TENON_RELAY_ACCESS_TOKEN must be at least 32 characters of A-Z a-z 0-9 . _ ~ + / = - (try: openssl rand -hex 32)");
+  }
+  const trustProxy = env.TENON_RELAY_TRUST_PROXY || "0";
+  if (trustProxy !== "0" && trustProxy !== "1") throw new Error("TENON_RELAY_TRUST_PROXY must be 0 or 1");
+  return {
+    accessToken,
+    host: env.TENON_RELAY_HOST || "127.0.0.1",
+    port: integer("TENON_RELAY_PORT", 8787, 0, 65_535),
+    trustProxy: trustProxy === "1",
+    connectionsPerRoute: integer("TENON_RELAY_CONNECTIONS_PER_ROUTE", 16, 1, 1000),
+    connectsPerMinute: integer("TENON_RELAY_CONNECTS_PER_MINUTE", 120, 1, 100_000),
+  };
+}

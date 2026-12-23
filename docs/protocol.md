@@ -1,0 +1,106 @@
+# relay 协议 v1
+
+主机（daemon）和客户端（手机）各自连到 relay，由 relay 接成一条透明的二进制通道。通道内是 `tenon-protocol` 的 `docs/connection.md` 定义的 Noise 握手和加密帧，与局域网直连相同。
+
+```mermaid
+sequenceDiagram
+    participant P as 手机
+    participant R as relay
+    participant D as daemon
+    D->>R: /host（令牌、路由密钥、routeId）
+    R-->>D: registered
+    P->>R: /client（routeId）
+    R-->>D: incoming（connectionId）
+    D->>R: /data（connectionId）
+    R-->>P: 完成 WebSocket 升级
+    R-->>D: 完成 WebSocket 升级
+    P->>D: Noise 首包，此后原样转发
+```
+
+## 三种连接
+
+地址是用户填写的 `wss://<域名>` 加下表路径。路径和查询参数里不放任何 ID、令牌或密钥。
+
+| 路径 | 谁来连 | `Sec-WebSocket-Protocol` | 其他请求头 |
+| --- | --- | --- | --- |
+| `/host` | daemon，常驻一条控制连接 | `tenon-relay.v1, <routeId>` | `Authorization`，见下文 |
+| `/data` | daemon，每个客户端一条 | `tenon-relay.v1, <connectionId>` | 无 |
+| `/client` | 手机 | `tenon-relay.v1, <routeId>` | 无 |
+
+子协议列表必须恰好按这个顺序给出两项，第一项是协议版本，第二项是 ID。relay 选中 `tenon-relay.v1` 作为回应。浏览器不能自定义请求头，但能传子协议，所以各端写法一致：
+
+```ts
+new WebSocket(`${relay}/client`, ["tenon-relay.v1", routeId]);
+```
+
+```dart
+WebSocketChannel.connect(Uri.parse('$relay/client'), protocols: ['tenon-relay.v1', routeId]);
+```
+
+## 路由
+
+- 路由密钥是 32 字节随机数，写成 43 个字符、无填充的 base64url。由 daemon 生成并长期保存，只发给 relay，不给手机。
+- `routeId` 是 `rt-` 加 `SHA-256(UTF-8("tenon-relay-route/1") || 密钥的 32 个原始字节)` 的小写 base32（RFC 4648 字母表，无填充），共 55 个字符。没有密钥就登记不了对应的路由。
+- `routeId` 随配对信息交给手机。知道它的人能向主机发起连接、占用连接名额，但通不过 Noise 握手。
+
+样本：
+
+| 项 | 值 |
+| --- | --- |
+| 密钥 | `AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8`（字节 `00`–`1f`） |
+| `routeId` | `rt-botitheiydra4nmbie6j2ao3hutvqcanqyics3kivqxe6by7k4eq` |
+
+## 主机
+
+1. 连接 `/host`，带上请求头。参数顺序、逗号后的一个空格和引号都要与下面一致：
+
+   ```text
+   Authorization: Tenon-Relay token="<relay 访问令牌>", secret="<路由密钥>"
+   ```
+
+2. 收到 `{"type":"registered"}` 才算登记成功。WebSocket 打开不代表登记成功，被拒绝时也会先打开，再收到关闭码。
+3. 每收到一条 `{"type":"incoming","connectionId":"<43 个字符>"}`，立即用该 ID 连接 `/data`。ID 只能用一次，从手机到达起 10 秒内有效，手机断开时提前失效。
+4. `/data` 打开后就是到手机的通道，在 `open` 回调里同步交给处理局域网连接的 `accept()`。relay 不在上面发送自己的消息。手机的首包可能紧跟着到达，晚挂监听会丢消息。
+
+控制连接上的消息是 JSON 文本，只由 relay 发给主机。主机忽略不认识的 `type`，自己不发消息。
+
+relay 每 30 秒在控制连接上发一次 WebSocket ping，到下一次 ping 时还没收到 pong 就断开。常见的 WebSocket 库会自动回 pong。主机超过 75 秒没收到 ping，应视为断线并重连。
+
+同一路由有新的合法控制连接时，旧连接收到 `4409`。控制连接断开或被取代，不影响已接通的数据连接。
+
+## 客户端
+
+1. 连接 `/client`。主机接通之前，relay 不回应升级请求，连接一直处于“正在连接”，最长约 10 秒。客户端自己的连接超时应大于 10 秒，否则读不到 `4408`。
+2. 连接打开后立即发 Noise 首包。被拒绝时连接也会先打开，再收到关闭码，所以完成 Noise 握手才算连上。
+
+## 转发
+
+- 每条二进制消息原样转发，保持边界和顺序。单条最多 1,050,112 字节，即 1 MiB 帧加密后的长度。
+- 发文本消息的一端收到 `1003`，超长消息的一端收到 `1009`。
+- 任一端断开时，relay 先发完已收到的消息，再用 `4411` 关闭另一端，不转达原来的关闭码。
+- 接收端变慢时，relay 停止读取发送端。发送端要按自己的 `bufferedAmount` 控制发送量。
+- ping 和 pong 只在一端与 relay 之间有效，不会转发，不能用来判断对端是否在线。relay 不在数据连接上发 ping，断网的一端靠 TCP keepalive 发现，可能要几分钟。需要更快发现时，在加密通道内自行探测。
+
+## 关闭码
+
+| 码 | 收到的一方 | 含义 | 建议处理 |
+| --- | --- | --- | --- |
+| 1001 | 所有 | relay 正在关闭 | 退避后重连 |
+| 1003 | 手机、数据连接 | 发了文本消息 | 实现有误，不重试 |
+| 1009 | 手机、数据连接 | 消息超长 | 实现有误，不重试 |
+| 4401 | 控制连接 | 访问令牌缺失或错误 | 停止重连，提示用户检查令牌 |
+| 4403 | 控制连接 | 路由密钥与 `routeId` 不符 | 停止重连 |
+| 4404 | 手机 | 主机不在线 | 退避后重连 |
+| 4406 | 所有 | 不支持的协议版本 | 停止重连，提示升级 |
+| 4408 | 手机 | 主机 10 秒内没有接通 | 退避后重连 |
+| 4409 | 控制连接 | 被同一路由的新控制连接取代 | 停止自动重连，否则两个进程会互相挤掉 |
+| 4410 | 数据连接 | 连接 ID 不存在、已过期或已用过 | 丢弃该 ID |
+| 4411 | 手机、数据连接 | 对端已断开 | 手机可重连，主机等下一次通知 |
+| 4429 | 所有 | 该 IP 建连过于频繁 | 至少等 1 分钟 |
+| 4430 | 手机 | 该路由的连接数已满 | 退避后重连 |
+
+其他情况（如 `1006`）按网络断开处理。连接 ID 有效的 `/data` 不计入建连频率。
+
+## 版本
+
+不兼容的改动使用新的子协议名，如 `tenon-relay.v2`。控制消息增加新的 `type` 或字段不算不兼容。
