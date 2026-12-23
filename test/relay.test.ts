@@ -3,11 +3,22 @@ import { once } from "node:events";
 import { connect } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { MAX_FRAME_BYTES, protectedRecordByteLength } from "@tenonade/protocol/connection";
-import { expect, test } from "vitest";
+import { expect, onTestFinished, test } from "vitest";
 import { WebSocket } from "ws";
 import { CloseCode, MAX_MESSAGE_BYTES, PROTOCOL } from "../src/protocol.js";
 import { deriveRouteId } from "../src/route-auth.js";
 import { accessToken, client, control, data, online, pair, Peer, relay, route } from "./helpers.js";
+
+function upgradeRequest(routeId: string) {
+  return [
+    "GET /client HTTP/1.1", "Host: relay", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+    "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==", `Sec-WebSocket-Protocol: ${PROTOCOL}, ${routeId}`, "", "",
+  ].join("\r\n");
+}
+
+function healthy(port: number) {
+  return fetch(`http://127.0.0.1:${port}/healthz`, { headers: { connection: "close" } }).then(res => res.ok, () => false);
+}
 
 test("路由 ID 与文档中的样本一致，只接受规范的 32 字节密钥", () => {
   expect(deriveRouteId("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")).toBe("rt-botitheiydra4nmbie6j2ao3hutvqcanqyics3kivqxe6by7k4eq");
@@ -125,10 +136,7 @@ test("升级完成前就发数据的客户端被断开，不缓存", async () =>
   const { host, target } = await online(port);
   const socket = connect(port, "127.0.0.1");
   socket.on("error", () => {});
-  socket.write([
-    "GET /client HTTP/1.1", "Host: relay", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
-    "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==", `Sec-WebSocket-Protocol: ${PROTOCOL}, ${target.id}`, "", "",
-  ].join("\r\n"));
+  socket.write(upgradeRequest(target.id));
   const { connectionId } = await host.json();
   const closed = once(socket, "close");
   socket.write("early");
@@ -179,6 +187,35 @@ test("接收端变慢时停止读取发送端，恢复后按序送达", async ()
   for (let i = 0; i < count; i++) expect((await phone.next()).readUInt32BE()).toBe(i);
 });
 
+test.each(["phone", "daemon"] as const)("%s 持续不读取时到期断开两端并释放名额", async side => {
+  const { port, logs } = await relay({ connectionsPerRoute: 1, stallTimeoutMs: 300 });
+  const pairing = await pair(port);
+  const other = pairing[side === "phone" ? "daemon" : "phone"];
+  pairing[side].ws.pause();
+  for (let i = 0; i < 1024; i++) other.ws.send(Buffer.alloc(64 * 1024));
+  other.ws.close(); // 积压挡在关闭帧前面，relay 读不到，只能靠期限发现。
+  await expect.poll(() => logs.join(), { timeout: 3000 }).toContain("client closed");
+  expect(await other.closed).toBe(1006);
+  pairing[side].ws.resume();
+  expect(await pairing[side].closed).toBe(1006);
+  client(port, pairing.target.id);
+  expect((await pairing.host.json()).type).toBe("incoming");
+});
+
+test("期限内恢复读取的连接不会被断开", async () => {
+  const { phone, daemon } = await pair((await relay({ stallTimeoutMs: 1000 })).port);
+  for (let round = 0; round < 3; round++) {
+    phone.ws.pause();
+    for (let i = 0; i < 512; i++) daemon.ws.send(Buffer.alloc(64 * 1024));
+    await sleep(500);
+    phone.ws.resume();
+    for (let i = 0; i < 512; i++) await phone.next();
+  }
+  await sleep(1100);
+  daemon.ws.send("still open", { binary: true });
+  expect((await phone.next()).toString()).toBe("still open");
+});
+
 test("每路由连接数超限时拒绝，断开后恢复", async () => {
   const { port, logs } = await relay({ connectionsPerRoute: 1 });
   const { target, phone, host } = await pair(port);
@@ -192,7 +229,8 @@ test("每路由连接数超限时拒绝，断开后恢复", async () => {
 test("按 IP 限制建连频率，未信任代理时忽略请求头", async () => {
   const direct = await relay({ connectsPerMinute: 2 });
   const { id } = route();
-  for (const code of [CloseCode.HostOffline, CloseCode.HostOffline, CloseCode.RateLimited]) {
+  // 超限在升级前拒绝，客户端看到的是连接失败。
+  for (const code of [CloseCode.HostOffline, CloseCode.HostOffline, 1006]) {
     expect(await client(direct.port, id, { "x-forwarded-for": randomBytes(4).join(".") }).closed).toBe(code);
   }
 
@@ -201,7 +239,30 @@ test("按 IP 限制建连频率，未信任代理时忽略请求头", async () =
   expect(await attempt("192.0.2.1")).toBe(CloseCode.HostOffline);
   expect(await attempt("192.0.2.2")).toBe(CloseCode.HostOffline);
   // 客户端自己写的前几项不可信，只看代理追加的最后一项。
-  expect(await attempt("203.0.113.9, 192.0.2.1")).toBe(CloseCode.RateLimited);
+  expect(await attempt("203.0.113.9, 192.0.2.1")).toBe(1006);
+});
+
+test("建连频率超限时回应 429 并立即释放连接，不等对方关闭", async () => {
+  const { port } = await relay({ connectsPerMinute: 0, maxConnections: 1 });
+  const socket = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+  onTestFinished(() => { socket.destroy(); });
+  socket.on("error", () => {});
+  socket.write(upgradeRequest(route().id));
+  const [response] = await once(socket, "data");
+  expect(response.toString()).toMatch(/^HTTP\/1\.1 429 /);
+  // 唯一的名额已经空出来，尽管这一端没有关闭。
+  await expect.poll(() => healthy(port)).toBe(true);
+});
+
+test("总连接数达到上限时拒绝新连接，有空位后恢复", async () => {
+  const { port } = await relay({ maxConnections: 2 });
+  const { host, target } = await online(port);
+  const phone = client(port, target.id);
+  await host.json();
+  expect(await client(port, target.id).closed).toBe(1006);
+  expect(await healthy(port)).toBe(false);
+  phone.ws.terminate();
+  await expect.poll(() => healthy(port)).toBe(true);
 });
 
 test("新的控制连接取代旧的，已接通的连接不受影响", async () => {

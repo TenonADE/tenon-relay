@@ -55,11 +55,14 @@ curl https://relay.example.com/healthz   # 返回 ok
 | `TENON_RELAY_PORT` | `8787` | 监听端口，`0` 为随机端口 |
 | `TENON_RELAY_TRUST_PROXY` | `0` | 设为 `1` 时，取 `X-Forwarded-For` 的最后一项作为客户端 IP |
 | `TENON_RELAY_CONNECTIONS_PER_ROUTE` | `16` | 每台电脑同时接入的客户端连接数，含等待接通的 |
-| `TENON_RELAY_CONNECTS_PER_MINUTE` | `120` | 每个 IP 每分钟的建连次数 |
+| `TENON_RELAY_CONNECTS_PER_MINUTE` | `120` | 每个 IP 每分钟的建连次数，超过时回应 HTTP 429 |
+| `TENON_RELAY_MAX_CONNECTIONS` | `1000` | 整个进程的连接总数上限，达到后直接拒绝新连接 |
 
 只有一层反向代理时才设 `TENON_RELAY_TRUST_PROXY=1`。没有反向代理时开启，客户端可以伪造 IP。有反向代理却不开启，所有人会共用一份建连次数。
 
-每个客户端连接最多占用几 MiB 内存。对端接收变慢时，relay 会停止读取，不会无限堆积。
+总数包括每台电脑的一条控制连接、每个手机连接对应的两条（手机和电脑各一条），也包括健康检查，所以达到上限时健康检查会失败。
+
+每个客户端连接最多占用几 MiB 内存。对端接收变慢时，relay 会停止读取，不会无限堆积，持续 60 秒没有恢复就断开两端。
 
 ## 升级
 

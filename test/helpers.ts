@@ -11,7 +11,7 @@ export const accessToken = "test-access-token-0123456789abcdef";
 export async function relay(options: Partial<RelayOptions> = {}) {
   const logs: string[] = [];
   const server = await startRelay({
-    accessToken, host: "127.0.0.1", port: 0, trustProxy: false, connectionsPerRoute: 16, connectsPerMinute: 1000,
+    accessToken, host: "127.0.0.1", port: 0, trustProxy: false, connectionsPerRoute: 16, connectsPerMinute: 1000, maxConnections: 1000,
     log: (event, fields) => logs.push(JSON.stringify({ event, ...fields })),
     ...options,
   });

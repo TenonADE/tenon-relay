@@ -15,9 +15,12 @@ export interface RelayOptions {
   trustProxy: boolean;
   connectionsPerRoute: number;
   connectsPerMinute: number;
+  /** 整个进程的 TCP 连接上限，含控制连接、等待中的连接和健康检查。 */
+  maxConnections: number;
   /** 以下默认值是协议的一部分，只有测试会改。 */
   pairTimeoutMs?: number;
   heartbeatMs?: number;
+  stallTimeoutMs?: number;
   log?(event: string, fields?: object): void;
 }
 
@@ -33,24 +36,40 @@ function send(ws: WebSocket, message: ControlMessage) {
   ws.send(JSON.stringify(message));
 }
 
+/** 在升级前拒绝。发完就销毁 socket，不等对方关闭。 */
+function refuse(socket: Duplex, status: string) {
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+}
+
 /** 单向转发。from 断开后，已收到的消息先发完再关闭 to。 */
-function forward(from: WebSocket, to: WebSocket) {
+function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number) {
+  let stall: NodeJS.Timeout | undefined;
   from.on("message", (data, binary) => {
     if (from.readyState !== WebSocket.OPEN || to.readyState !== WebSocket.OPEN) return;
     if (!binary) return from.close(CloseCode.BinaryOnly, "binary messages only");
     to.send(data, { binary: true }, () => {
-      if (from.isPaused && to.bufferedAmount <= MAX_BACKLOG_BYTES) from.resume();
+      if (!from.isPaused || to.bufferedAmount > MAX_BACKLOG_BYTES) return;
+      clearTimeout(stall);
+      stall = undefined;
+      from.resume();
     });
-    if (to.bufferedAmount > MAX_BACKLOG_BYTES) from.pause();
+    if (to.bufferedAmount <= MAX_BACKLOG_BYTES) return;
+    from.pause();
+    // 暂停期间发现不了 from 断开，to 又一直不读时只能靠期限收尾。
+    stall ??= setTimeout(() => {
+      from.terminate();
+      to.terminate();
+    }, stallTimeoutMs);
   });
   from.once("close", () => {
+    clearTimeout(stall);
     to.resume(); // 暂停中的连接读不到对方的关闭帧。
     to.close(CloseCode.PeerClosed, "peer closed");
   });
 }
 
 export async function startRelay(options: RelayOptions) {
-  const { pairTimeoutMs = 10_000, heartbeatMs = 30_000, log = writeLog } = options;
+  const { pairTimeoutMs = 10_000, heartbeatMs = 30_000, stallTimeoutMs = 60_000, log = writeLog } = options;
   const hosts = new Map<string, { ws: WebSocket; alive: boolean }>();
   /** 等待主机接通的客户端。调用后完成它的 WebSocket 升级，客户端已断开时返回 undefined。 */
   const waiting = new Map<string, () => WebSocket | undefined>();
@@ -128,7 +147,7 @@ export async function startRelay(options: RelayOptions) {
     if (!server.listening) return socket.destroy();
     const path = req.url;
     if (path !== "/host" && path !== "/data" && path !== "/client") {
-      return socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return refuse(socket, "404 Not Found");
     }
     const [version, id = ""] = (req.headers["sec-websocket-protocol"] ?? "").split(",").map(item => item.trim());
 
@@ -138,8 +157,8 @@ export async function startRelay(options: RelayOptions) {
       const client = accept();
       const host = upgrade(req, socket, head);
       if (client && host) {
-        forward(client, host);
-        forward(host, client);
+        forward(client, host, stallTimeoutMs);
+        forward(host, client, stallTimeoutMs);
       } else {
         (client ?? host)?.close(CloseCode.PeerClosed, "peer closed");
       }
@@ -157,8 +176,7 @@ export async function startRelay(options: RelayOptions) {
     attempts.set(ip, count);
     if (count > options.connectsPerMinute) {
       if (count === options.connectsPerMinute + 1) log("rate limited", { ip }); // 每分钟只记一次，避免刷日志。
-      upgrade(req, socket, head)?.close(CloseCode.RateLimited, "too many connection attempts");
-      return;
+      return refuse(socket, "429 Too Many Requests");
     }
     if (version !== PROTOCOL) return reject(CloseCode.UnsupportedVersion, "unsupported relay protocol");
     if (path === "/data") return reject(CloseCode.InvalidConnectionId, "unknown, expired or used connection id");
@@ -180,6 +198,7 @@ export async function startRelay(options: RelayOptions) {
     wait(req, socket, head, host.ws, id);
   });
 
+  server.maxConnections = options.maxConnections;
   server.listen(options.port, options.host);
   await once(server, "listening");
   const { port } = server.address() as AddressInfo;

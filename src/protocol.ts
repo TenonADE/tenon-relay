@@ -15,7 +15,6 @@ export const CloseCode = {
   Replaced: 4409,
   InvalidConnectionId: 4410,
   PeerClosed: 4411,
-  RateLimited: 4429,
   RouteFull: 4430,
 } as const;
 

@@ -19,5 +19,6 @@ export function readConfig(env: NodeJS.ProcessEnv): RelayOptions {
     trustProxy: trustProxy === "1",
     connectionsPerRoute: integer("TENON_RELAY_CONNECTIONS_PER_ROUTE", 16, 1, 1000),
     connectsPerMinute: integer("TENON_RELAY_CONNECTS_PER_MINUTE", 120, 1, 100_000),
+    maxConnections: integer("TENON_RELAY_MAX_CONNECTIONS", 1000, 1, 100_000),
   };
 }
