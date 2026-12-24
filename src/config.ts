@@ -1,6 +1,8 @@
+import { isIP } from "node:net";
 import type { RelayOptions } from "./relay.js";
+import type { StunOptions } from "./stun.js";
 
-export function readConfig(env: NodeJS.ProcessEnv): RelayOptions {
+export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?: StunOptions } {
   function integer(name: string, fallback: number, min: number, max: number) {
     const value = Number(env[name] || fallback);
     if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
@@ -12,7 +14,9 @@ export function readConfig(env: NodeJS.ProcessEnv): RelayOptions {
   }
   const trustProxy = env.TENON_RELAY_TRUST_PROXY || "0";
   if (trustProxy !== "0" && trustProxy !== "1") throw new Error("TENON_RELAY_TRUST_PROXY must be 0 or 1");
-  return {
+  const stunHost = env.TENON_RELAY_STUN_HOST || "::";
+  if (!isIP(stunHost)) throw new Error("TENON_RELAY_STUN_HOST must be an IP address");
+  const relay = {
     accessToken,
     host: env.TENON_RELAY_HOST || "127.0.0.1",
     port: integer("TENON_RELAY_PORT", 8787, 0, 65_535),
@@ -21,4 +25,6 @@ export function readConfig(env: NodeJS.ProcessEnv): RelayOptions {
     connectsPerMinute: integer("TENON_RELAY_CONNECTS_PER_MINUTE", 120, 1, 100_000),
     maxConnections: integer("TENON_RELAY_MAX_CONNECTIONS", 1000, 1, 100_000),
   };
+  if (env.TENON_RELAY_STUN_PORT === "off") return { relay };
+  return { relay, stun: { host: stunHost, port: integer("TENON_RELAY_STUN_PORT", 3478, 0, 65_535) } };
 }

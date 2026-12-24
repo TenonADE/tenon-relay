@@ -1,6 +1,8 @@
 # tenon-relay
 
-可自建的转发服务。手机与电脑直连不通时，两边都连到 relay，由它原样转发端到端加密的数据。没有账号，不存数据，不写库。一个进程，默认只监听本机，由反向代理提供 `wss://`。
+可自建的转发服务。手机与电脑直连不通时，两边都连到 relay，由它原样转发端到端加密的数据。没有账号，不存数据，不写库。一个进程，转发服务默认只监听本机，由反向代理提供 `wss://`。
+
+同一个进程还在 UDP 3478 提供 STUN，手机和电脑打洞前用它查询自己的公网地址。不提供 TURN。
 
 接入方式、消息格式和关闭码见 [docs/protocol.md](docs/protocol.md)。
 
@@ -12,23 +14,28 @@
 | 路由 ID，即哪些连接属于同一台电脑 | 设备名、设备 ID、设备公钥 |
 | 访问令牌和路由密钥（登记时用来校验，只在内存里） | 两端的私钥和配对秘密 |
 
-控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。
+控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。STUN 的日志不记来源地址。
 
 ## 部署
 
 需要一个域名和一台服务器。先生成访问令牌，保存在只有自己能读的文件里：
 
 ```sh
-(umask 077; echo "TENON_RELAY_ACCESS_TOKEN=$(openssl rand -hex 32)" > relay.env)
-echo "TENON_RELAY_TRUST_PROXY=1" >> relay.env
+(umask 077; sed "s/^TENON_RELAY_ACCESS_TOKEN=$/&$(openssl rand -hex 32)/" deploy/relay.env.example > relay.env)
 ```
 
-用 Docker 运行：
+在 Linux 服务器上用 Docker Compose 运行，配置见 [compose.yaml](deploy/compose.yaml)：
+
+```sh
+docker compose -f deploy/compose.yaml up -d --build
+```
+
+不用 Compose 时，等价的命令是：
 
 ```sh
 docker build -t tenon-relay .
-docker run -d --name tenon-relay --restart unless-stopped \
-  --env-file relay.env -p 127.0.0.1:8787:8787 tenon-relay
+docker run -d --name tenon-relay --restart unless-stopped --network host \
+  --env-file relay.env -e TENON_RELAY_HOST=127.0.0.1 tenon-relay
 ```
 
 或者直接用 Node.js 24 和 pnpm 运行。`@tenonade/protocol` 只有测试用到，单独检出本仓库也能构建：
@@ -44,7 +51,38 @@ node --env-file=relay.env dist/main.js
 curl https://relay.example.com/healthz   # 返回 ok
 ```
 
-容器内监听 `0.0.0.0`，所以端口要像上面那样只发布到 `127.0.0.1`，不要绕过反向代理直接暴露。反向代理若开启访问日志，不要记录 `Authorization` 请求头。
+镜像默认监听 `0.0.0.0`，使用主机网络时要像上面那样改为 `127.0.0.1`，不要绕过反向代理直接暴露 8787。反向代理若开启访问日志，不要记录 `Authorization` 请求头。
+
+### STUN
+
+反向代理只转发 TCP，不转发 UDP，STUN 由手机和电脑直接访问：
+
+1. 在系统防火墙和云服务商的安全组里放行 UDP 3478 入站，例如 `sudo ufw allow 3478/udp`。
+2. relay 的域名要直接解析到这台服务器。经过 CDN 代理时，UDP 到不了服务器。
+3. 服务器有多个公网 IP 时，把 `TENON_RELAY_STUN_HOST` 设为域名解析到的那个，否则回包可能从另一个 IP 发出，被客户端丢弃。
+
+STUN 返回的是它看到的来源地址，所以 Docker 要用主机网络。端口映射（`-p 3478:3478/udp`）时来源不一定真实：
+
+| 环境 | 来源地址 |
+| --- | --- |
+| Linux，主机网络或不用 Docker | 真实 |
+| Linux，默认桥接网络加端口映射 | 外部 IPv4 通常真实；容器没有 IPv6 时，IPv6 请求经 `docker-proxy` 转发，变成网桥地址 |
+| Docker Desktop、rootless Docker、Swarm 入口网络 | 通常是内部网关的地址，不能用 |
+
+只能用端口映射时，转发端口只发布到本机，STUN 只发布到 IPv4，并去掉 `--network host` 和 `-e TENON_RELAY_HOST=127.0.0.1`：
+
+```sh
+docker run -d --name tenon-relay --restart unless-stopped --env-file relay.env \
+  -p 127.0.0.1:8787:8787 -p 0.0.0.0:3478:3478/udp tenon-relay
+```
+
+部署后，从服务器以外的网络用 coturn 自带的工具检查，返回的地址应与 `curl -4 https://ifconfig.me` 相同：
+
+```sh
+turnutils_stunclient relay.example.com
+```
+
+STUN 不认证，任何人都能查询自己的地址。响应最多比请求多 24 字节，不带多余内容。格式不对的包直接丢弃。每个来源（IPv4 地址或 IPv6 /64 网段）每分钟最多回应 120 次，同时最多记录 1 万个来源，超过后本分钟内不再回应。STUN 不可用时只影响打洞，转发照常。
 
 ## 配置
 
@@ -57,6 +95,10 @@ curl https://relay.example.com/healthz   # 返回 ok
 | `TENON_RELAY_CONNECTIONS_PER_ROUTE` | `16` | 每台电脑同时接入的客户端连接数，含等待接通的 |
 | `TENON_RELAY_CONNECTS_PER_MINUTE` | `120` | 每个 IP 每分钟的建连次数，超过时回应 HTTP 429 |
 | `TENON_RELAY_MAX_CONNECTIONS` | `1000` | 整个进程的连接总数上限，达到后直接拒绝新连接 |
+| `TENON_RELAY_STUN_PORT` | `3478` | STUN 的 UDP 端口，`off` 为关闭，`0` 为随机端口。手机和电脑固定使用 3478，改掉后要由防火墙或路由器把 3478 转过来 |
+| `TENON_RELAY_STUN_HOST` | `::` | STUN 的监听 IP，`::` 同时接收 IPv4 和 IPv6。系统停用了 IPv6 时改为 `0.0.0.0` |
+
+端口被占用时拒绝启动，并在错误里写明是哪个端口。
 
 只有一层反向代理时才设 `TENON_RELAY_TRUST_PROXY=1`。没有反向代理时开启，客户端可以伪造 IP。有反向代理却不开启，所有人会共用一份建连次数。
 
@@ -69,11 +111,10 @@ curl https://relay.example.com/healthz   # 返回 ok
 拉取新版本，重新构建，再替换进程。数据都在内存里，不需要备份或迁移：
 
 ```sh
-git pull && docker build -t tenon-relay .
-docker rm -f tenon-relay   # 再执行上面的 docker run
+git pull && docker compose -f deploy/compose.yaml up -d --build
 ```
 
-重启会断开所有连接，由电脑和手机自行重连。`docker stop` 发送 `SIGTERM`，relay 通知各连接后退出，最多等 3 秒。
+不用 Compose 时，重新构建镜像，`docker rm -f tenon-relay` 后再执行上面的 `docker run`。重启会断开所有连接，由电脑和手机自行重连。`docker stop` 发送 `SIGTERM`，relay 通知各连接后退出，最多等 3 秒。
 
 ## 更换令牌
 
@@ -90,10 +131,10 @@ pnpm install
 pnpm lint && pnpm typecheck && pnpm test && pnpm build
 ```
 
-启动一个测试用 relay，端口见输出的 `listening` 一行：
+启动一个测试用 relay，端口见输出的 `listening` 和 `stun listening` 两行。同一台机器上跑多个时，STUN 要用随机端口或关闭，否则会抢占 3478：
 
 ```sh
-TENON_RELAY_ACCESS_TOKEN=$(printf 'test%.0s' {1..8}) TENON_RELAY_PORT=0 pnpm start
+TENON_RELAY_ACCESS_TOKEN=$(printf 'test%.0s' {1..8}) TENON_RELAY_PORT=0 TENON_RELAY_STUN_PORT=0 pnpm start
 ```
 
 路由密钥的校验移植自 Paseo，见 [NOTICE](NOTICE)。

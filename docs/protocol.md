@@ -108,6 +108,16 @@ relay 每 30 秒在控制连接上发一次 WebSocket ping，到下一次 ping �
 - 同一 IP 建连过于频繁时，回应 HTTP `429` 并关闭连接，至少等 1 分钟再试。连接 ID 有效的 `/data` 不计入频率。
 - relay 的总连接数已满时，直接关闭 TCP 连接。经过反向代理时，通常表现为 HTTP `502`。
 
+## STUN
+
+relay 进程同时在 UDP 上提供 STUN（RFC 5389），供 WebRTC 收集服务器反射地址。手机和电脑都用 `stun:<relay 主机名>:3478`，主机名取自用户填写的 relay 地址。这个端口是约定值，不随 `wss://` 的端口变化，也不在协议里下发。
+
+- 只处理不带认证的 Binding 请求，回应 `XOR-MAPPED-ADDRESS`，支持 IPv4 和 IPv6。没有 TURN，也不支持 RFC 3489 的旧格式（没有 magic cookie）。
+- 带有不认识的必须理解属性（如 `CHANGE-REQUEST`）时，按 RFC 回应 `420`。
+- 其他包一律丢弃，不回应。带 `FINGERPRINT` 时会校验，不对也丢弃。
+- 每个来源（IPv4 地址或 IPv6 /64 网段）每分钟最多回应 120 次，超过后不回应。
+- relay 可以关闭 STUN，UDP 也可能被防火墙拦截。拿不到服务器反射地址时，继续用 relay 转发，不要当作连接失败。
+
 ## 版本
 
 不兼容的改动使用新的子协议名，如 `tenon-relay.v2`。控制消息增加新的 `type` 或字段不算不兼容。

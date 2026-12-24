@@ -28,7 +28,7 @@ export interface RelayOptions {
 const MAX_BACKLOG_BYTES = 256 * 1024;
 const SHUTDOWN_GRACE_MS = 3000;
 
-function writeLog(event: string, fields?: object) {
+export function writeLog(event: string, fields?: object) {
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...fields }));
 }
 

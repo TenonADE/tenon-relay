@@ -15,6 +15,6 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY LICENSE NOTICE ./
 USER node
-EXPOSE 8787
+EXPOSE 8787 3478/udp
 HEALTHCHECK CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.TENON_RELAY_PORT || 8787) + '/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 CMD ["node", "dist/main.js"]
