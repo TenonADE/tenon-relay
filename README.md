@@ -60,6 +60,7 @@ curl https://relay.example.com/healthz   # 返回 ok
 1. 在系统防火墙和云服务商的安全组里放行 UDP 3478 入站，例如 `sudo ufw allow 3478/udp`。
 2. relay 的域名要直接解析到这台服务器。经过 CDN 代理时，UDP 到不了服务器。
 3. 服务器有多个公网 IP 时，把 `TENON_RELAY_STUN_HOST` 设为域名解析到的那个，否则回包可能从另一个 IP 发出，被客户端丢弃。
+4. 3478 已被同一台服务器上的 coturn 占用时，把 `TENON_RELAY_STUN_PORT` 设为 `off`，由 coturn 回答查询。它默认就提供 STUN，用下面的命令确认即可。
 
 STUN 返回的是它看到的来源地址，所以 Docker 要用主机网络。端口映射（`-p 3478:3478/udp`）时来源不一定真实：
 
