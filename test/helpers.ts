@@ -57,8 +57,8 @@ export class Peer {
   }
 }
 
-export function control(port: number, { id, secret }: { id: string; secret: string }, token = accessToken) {
-  return new Peer(port, "/host", [PROTOCOL, id], { authorization: `Tenon-Relay token="${token}", secret="${secret}"` });
+export function control(port: number, { id, secret }: { id: string; secret: string }, token = accessToken, headers = {}) {
+  return new Peer(port, "/host", [PROTOCOL, id], { authorization: `Tenon-Relay token="${token}", secret="${secret}"`, ...headers });
 }
 
 export async function online(port: number, target = route()) {

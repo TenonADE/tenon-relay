@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import { CloseCode, MAX_MESSAGE_BYTES, PROTOCOL, type ControlMessage } from "./protocol.js";
+import { resolvePublicAddress } from "./public-address.js";
 import { deriveRouteId } from "./route-auth.js";
 
 export interface RelayOptions {
@@ -17,6 +18,8 @@ export interface RelayOptions {
   connectsPerMinute: number;
   /** 整个进程的 TCP 连接上限，含控制连接、等待中的连接和健康检查。 */
   maxConnections: number;
+  /** 告诉主机的公网 IPv4，原样使用。省略时从登记请求的 Host 得到。 */
+  publicAddress?: string;
   /** 以下默认值是协议的一部分，只有测试会改。 */
   pairTimeoutMs?: number;
   heartbeatMs?: number;
@@ -96,7 +99,12 @@ export async function startRelay(options: RelayOptions) {
     return ws;
   }
 
-  function register(ws: WebSocket, routeId: string) {
+  async function sendPublicAddress(ws: WebSocket, requestHost?: string) {
+    const address = options.publicAddress ?? await resolvePublicAddress(requestHost);
+    if (address && ws.readyState === WebSocket.OPEN) send(ws, { type: "publicAddress", address });
+  }
+
+  function register(ws: WebSocket, routeId: string, requestHost?: string) {
     const host = { ws, alive: true };
     const replaced = hosts.get(routeId);
     hosts.set(routeId, host);
@@ -108,6 +116,7 @@ export async function startRelay(options: RelayOptions) {
     });
     send(ws, { type: "registered" });
     log("host registered", { route: routeId.slice(0, 9), replaced: !!replaced });
+    void sendPublicAddress(ws, requestHost);
   }
 
   /** 主机接通前不回应升级请求，客户端此时发不出消息，也就没有数据要缓存。 */
@@ -188,7 +197,7 @@ export async function startRelay(options: RelayOptions) {
       }
       if (deriveRouteId(secret) !== id) return reject(CloseCode.RouteDenied, "route secret does not match");
       const ws = upgrade(req, socket, head);
-      if (ws) register(ws, id);
+      if (ws) register(ws, id, req.headers.host);
       return;
     }
 

@@ -14,7 +14,7 @@
 | 路由 ID，即哪些连接属于同一台电脑 | 设备名、设备 ID、设备公钥 |
 | 访问令牌和路由密钥（登记时用来校验，只在内存里） | 两端的私钥和配对秘密 |
 
-控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。STUN 的日志不记来源地址。
+控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。STUN 的日志不记来源地址。relay 自己的主机名和公网地址也不写进日志。
 
 ## 部署
 
@@ -58,9 +58,22 @@ curl https://relay.example.com/healthz   # 返回 ok
 反向代理只转发 TCP，不转发 UDP，STUN 由手机和电脑直接访问：
 
 1. 在系统防火墙和云服务商的安全组里放行 UDP 3478 入站，例如 `sudo ufw allow 3478/udp`。
-2. relay 的域名要直接解析到这台服务器。经过 CDN 代理时，UDP 到不了服务器。
-3. 服务器有多个公网 IP 时，把 `TENON_RELAY_STUN_HOST` 设为域名解析到的那个，否则回包可能从另一个 IP 发出，被客户端丢弃。
+2. 让 relay 知道自己的公网 IPv4，见下文。域名直接解析到这台服务器时不用配置。
+3. 服务器有多个公网 IP 时，把 `TENON_RELAY_STUN_HOST` 设为域名解析到的那个（填了 `TENON_RELAY_PUBLIC_ADDRESS` 时与它相同），否则回包可能从另一个 IP 发出，被客户端丢弃。
 4. 3478 已被同一台服务器上的 coturn 占用时，把 `TENON_RELAY_STUN_PORT` 设为 `off`，由 coturn 回答查询。它默认就提供 STUN，用下面的命令确认即可。
+
+电脑登记时，relay 把自己的公网 IPv4 告诉它，再由它转告手机。这样电脑开着代理的 Fake-IP、域名被解析成 `198.18.x.x` 时，STUN 仍然可用。relay 默认解析电脑访问它用的域名（请求的 `Host` 头），只采用公网地址：
+
+| 部署方式 | 要做什么 |
+| --- | --- |
+| Caddy，或按示例传了 `Host` 的 nginx | 不用配置 |
+| 直接用公网 IP 访问 | 不用配置 |
+| 反向代理没有传 `Host` | 补上 `Host`，或填 `TENON_RELAY_PUBLIC_ADDRESS` |
+| 经过 CDN | 必须把 `TENON_RELAY_PUBLIC_ADDRESS` 填成服务器自己的公网 IPv4。否则得到的是 CDN 的地址，UDP 到不了服务器 |
+| 家里的服务器加端口转发 | 路由器要同时转发 UDP 3478。域名在家里解析成内网地址时，填路由器的公网 IPv4 |
+| Docker | 与以上相同，容器里解析不对时填 `TENON_RELAY_PUBLIC_ADDRESS` |
+
+得不到公网地址时，手机和电脑改用域名查询，其他功能不受影响。填写的地址原样使用，公网 IP 变化后要跟着改；自动得到的地址在电脑下次登记时更新。
 
 STUN 返回的是它看到的来源地址，所以 Docker 要用主机网络。端口映射（`-p 3478:3478/udp`）时来源不一定真实：
 
@@ -77,7 +90,7 @@ docker run -d --name tenon-relay --restart unless-stopped --env-file relay.env \
   -p 127.0.0.1:8787:8787 -p 0.0.0.0:3478:3478/udp tenon-relay
 ```
 
-部署后，从服务器以外的网络用 coturn 自带的工具检查，返回的地址应与 `curl -4 https://ifconfig.me` 相同：
+部署后，从服务器以外的网络用 coturn 自带的工具检查，返回的地址应与 `curl -4 https://ifconfig.me` 相同。经过 CDN 时，把域名换成服务器的公网 IPv4：
 
 ```sh
 turnutils_stunclient relay.example.com
@@ -98,6 +111,7 @@ STUN 不认证，任何人都能查询自己的地址。响应最多比请求多
 | `TENON_RELAY_MAX_CONNECTIONS` | `1000` | 整个进程的连接总数上限，达到后直接拒绝新连接 |
 | `TENON_RELAY_STUN_PORT` | `3478` | STUN 的 UDP 端口，`off` 为关闭，`0` 为随机端口。手机和电脑固定使用 3478，改掉后要由防火墙或路由器把 3478 转过来 |
 | `TENON_RELAY_STUN_HOST` | `::` | STUN 的监听 IP，`::` 同时接收 IPv4 和 IPv6。系统停用了 IPv6 时改为 `0.0.0.0` |
+| `TENON_RELAY_PUBLIC_ADDRESS` | 自动得到 | 告诉电脑的公网 IPv4，供 STUN 使用。经过 CDN 或服务器上解析不对时填写，见 [STUN](#stun)。不是 IPv4 时拒绝启动 |
 
 端口被占用时拒绝启动，并在错误里写明是哪个端口。
 

@@ -1,4 +1,4 @@
-import { isIP } from "node:net";
+import { isIP, isIPv4 } from "node:net";
 import type { RelayOptions } from "./relay.js";
 import type { StunOptions } from "./stun.js";
 
@@ -16,6 +16,8 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   if (trustProxy !== "0" && trustProxy !== "1") throw new Error("TENON_RELAY_TRUST_PROXY must be 0 or 1");
   const stunHost = env.TENON_RELAY_STUN_HOST || "::";
   if (!isIP(stunHost)) throw new Error("TENON_RELAY_STUN_HOST must be an IP address");
+  const publicAddress = env.TENON_RELAY_PUBLIC_ADDRESS || undefined;
+  if (publicAddress && !isIPv4(publicAddress)) throw new Error("TENON_RELAY_PUBLIC_ADDRESS must be an IPv4 address");
   const relay = {
     accessToken,
     host: env.TENON_RELAY_HOST || "127.0.0.1",
@@ -24,6 +26,7 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
     connectionsPerRoute: integer("TENON_RELAY_CONNECTIONS_PER_ROUTE", 16, 1, 1000),
     connectsPerMinute: integer("TENON_RELAY_CONNECTS_PER_MINUTE", 120, 1, 100_000),
     maxConnections: integer("TENON_RELAY_MAX_CONNECTIONS", 1000, 1, 100_000),
+    publicAddress,
   };
   if (env.TENON_RELAY_STUN_PORT === "off") return { relay };
   return { relay, stun: { host: stunHost, port: integer("TENON_RELAY_STUN_PORT", 3478, 0, 65_535) } };

@@ -9,6 +9,7 @@ sequenceDiagram
     participant D as daemon
     D->>R: /host（令牌、路由密钥、routeId）
     R-->>D: registered
+    R-->>D: publicAddress（得到公网 IPv4 时）
     P->>R: /client（routeId）
     R-->>D: incoming（connectionId）
     D->>R: /data（connectionId）
@@ -60,7 +61,8 @@ WebSocketChannel.connect(Uri.parse('$relay/client'), protocols: ['tenon-relay.v1
 
 2. 收到 `{"type":"registered"}` 才算登记成功。WebSocket 打开不代表登记成功，被拒绝时也会先打开，再收到关闭码。
 3. 每收到一条 `{"type":"incoming","connectionId":"<43 个字符>"}`，立即用该 ID 连接 `/data`。ID 只能用一次，从手机到达起 10 秒内有效，手机断开时提前失效。
-4. `/data` 打开后就是到手机的通道，在 `open` 回调里同步交给处理局域网连接的 `accept()`。relay 不在上面发送自己的消息。手机的首包可能紧跟着到达，晚挂监听会丢消息。
+4. 可能收到一条 `{"type":"publicAddress","address":"<IPv4>"}`，这是 relay 的公网 IPv4，用于 [STUN](#stun)。它总在 `registered` 之后，与 `incoming` 的先后不定。relay 得不到地址时不发，主机不要等它。
+5. `/data` 打开后就是到手机的通道，在 `open` 回调里同步交给处理局域网连接的 `accept()`。relay 不在上面发送自己的消息。手机的首包可能紧跟着到达，晚挂监听会丢消息。
 
 控制连接上的消息是 JSON 文本，只由 relay 发给主机。主机忽略不认识的 `type`，自己不发消息。
 
@@ -110,7 +112,12 @@ relay 每 30 秒在控制连接上发一次 WebSocket ping，到下一次 ping �
 
 ## STUN
 
-relay 进程同时在 UDP 上提供 STUN（RFC 5389），供 WebRTC 收集服务器反射地址。手机和电脑都用 `stun:<relay 主机名>:3478`，主机名取自用户填写的 relay 地址。这个端口是约定值，不随 `wss://` 的端口变化，也不在协议里下发。
+relay 进程同时在 UDP 上提供 STUN（RFC 5389），供 WebRTC 收集服务器反射地址。端口固定为 3478，是约定值，不随 `wss://` 的端口变化，也不在协议里下发。地址可以用 relay 主机名，也可以用控制连接上收到的 `publicAddress`。后者不受代理软件 Fake-IP 的影响，两端如何选用见 `tenon-protocol` 的 `docs/connection.md`。
+
+relay 按下面的顺序得到 `publicAddress`，每次登记时查一次：
+
+1. 环境变量 `TENON_RELAY_PUBLIC_ADDRESS`，原样使用。
+2. 登记请求的 `Host` 头去掉端口。是 IPv4 就直接用，是域名就用系统解析取 IPv4。结果不是公网地址时不用，包括私有、环回、链路本地、`100.64.0.0/10`、`198.18.0.0/15`、组播和保留网段。
 
 - 只处理不带认证的 Binding 请求，回应 `XOR-MAPPED-ADDRESS`，支持 IPv4 和 IPv6。没有 TURN，也不支持 RFC 3489 的旧格式（没有 magic cookie）。
 - 带有不认识的必须理解属性（如 `CHANGE-REQUEST`）时，按 RFC 回应 `420`。

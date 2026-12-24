@@ -21,4 +21,5 @@ export const CloseCode = {
 /** relay 在控制连接上发给主机的消息。 */
 export type ControlMessage =
   | { type: "registered" }
+  | { type: "publicAddress"; address: string }
   | { type: "incoming"; connectionId: string };

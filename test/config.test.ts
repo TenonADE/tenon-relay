@@ -24,11 +24,19 @@ test("STUN 可以换端口和监听地址，也可以关掉", () => {
   expect(stun({ TENON_RELAY_STUN_PORT: "off" })).toBeUndefined();
 });
 
-test("拒绝无效的数值和开关", () => {
+test("公网地址可以不填，填写后原样使用", () => {
+  const publicAddress = (value: string) =>
+    readConfig({ TENON_RELAY_ACCESS_TOKEN: accessToken, TENON_RELAY_PUBLIC_ADDRESS: value }).relay.publicAddress;
+  expect(publicAddress("")).toBeUndefined();
+  expect(publicAddress("10.0.0.5")).toBe("10.0.0.5");
+});
+
+test("拒绝无效的数值、开关和地址", () => {
   for (const env of [
     { TENON_RELAY_PORT: "70000" }, { TENON_RELAY_PORT: "abc" },
     { TENON_RELAY_CONNECTIONS_PER_ROUTE: "0" }, { TENON_RELAY_TRUST_PROXY: "yes" },
     { TENON_RELAY_STUN_PORT: "false" }, { TENON_RELAY_STUN_HOST: "localhost" },
+    { TENON_RELAY_PUBLIC_ADDRESS: "relay.example.com" }, { TENON_RELAY_PUBLIC_ADDRESS: "2001:db8::1" },
   ]) {
     expect(() => readConfig({ TENON_RELAY_ACCESS_TOKEN: accessToken, ...env })).toThrow(Object.keys(env)[0]);
   }
