@@ -18,6 +18,12 @@ test("默认 WebSocket 只监听本机、不信任代理，STUN 监听所有地�
   });
 });
 
+test("信令专用模式不要求数据中继令牌，不能意外启用", () => {
+  expect(readConfig({ TENON_RELAY_ASSIST_ONLY: "1" }).relay.assistOnly).toBe(true);
+  expect(() => readConfig({ TENON_RELAY_ASSIST_ONLY: "true" })).toThrow("TENON_RELAY_ASSIST_ONLY");
+  expect(() => readConfig({ TENON_RELAY_ASSIST_ONLY: "0" })).toThrow("TENON_RELAY_ACCESS_TOKEN");
+});
+
 test("STUN 可以换端口和监听地址，也可以关掉", () => {
   const stun = (env: NodeJS.ProcessEnv) => readConfig({ TENON_RELAY_ACCESS_TOKEN: accessToken, ...env }).stun;
   expect(stun({ TENON_RELAY_STUN_HOST: "0.0.0.0", TENON_RELAY_STUN_PORT: "13478" })).toEqual({ host: "0.0.0.0", port: 13478 });
