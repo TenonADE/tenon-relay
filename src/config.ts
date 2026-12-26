@@ -8,8 +8,10 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
     if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
     return value;
   }
+  const mode = env.TENON_RELAY_ASSIST_ONLY || "0";
+  if (mode !== "0" && mode !== "1") throw new Error("TENON_RELAY_ASSIST_ONLY must be 0 or 1");
   const accessToken = env.TENON_RELAY_ACCESS_TOKEN ?? "";
-  if (!/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
+  if (mode !== "1" && !/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
     throw new Error("TENON_RELAY_ACCESS_TOKEN must be at least 32 characters of A-Z a-z 0-9 . _ ~ + / = - (try: openssl rand -hex 32)");
   }
   const trustProxy = env.TENON_RELAY_TRUST_PROXY || "0";
@@ -20,6 +22,7 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   if (publicAddress && !isIPv4(publicAddress)) throw new Error("TENON_RELAY_PUBLIC_ADDRESS must be an IPv4 address");
   const relay = {
     accessToken,
+    ...(mode === "1" && { assistOnly: true }),
     host: env.TENON_RELAY_HOST || "127.0.0.1",
     port: integer("TENON_RELAY_PORT", 8787, 0, 65_535),
     trustProxy: trustProxy === "1",

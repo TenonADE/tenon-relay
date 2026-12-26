@@ -16,6 +16,23 @@
 
 控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。STUN 的日志不记来源地址。relay 自己的主机名和公网地址也不写进日志。
 
+## 仅提供辅助直连
+
+默认模式保留原有自建数据中继逻辑。若要部署类似 `wss://relay.tenon.fans` 的辅助直连协调服务，请启动单独实例，不要在原有自建数据中继实例上直接开启。
+
+开启 `TENON_RELAY_ASSIST_ONLY=1` 后，服务默认绑定 `127.0.0.1`，无需配置访问令牌，只转发 `/assist/host` 与 `/assist/client` 的 WebSocket 握手和加密信令，并禁用普通 `/host`、`/client` 与 `/data` 路径。
+
+```dotenv
+TENON_RELAY_ASSIST_ONLY=1
+TENON_RELAY_PORT=8788
+# 同机已有公网 UDP 3478 STUN 服务时可关闭内置端口直接复用
+# TENON_RELAY_STUN_PORT=off
+# 需绕开 CDN 或 DNS 假地址时填写公网 IPv4
+# TENON_RELAY_PUBLIC_ADDRESS=203.0.113.10
+```
+
+反向代理负责终结 TLS，将公网域名的 `/assist/host` 与 `/assist/client` 路径转发到本机 `127.0.0.1` 的 `8788` 端口，并保留 WebSocket 升级头。辅助直连还需要公网 UDP 3478 的 STUN 服务，不提供 TURN 流量转发。
+
 ## 部署
 
 需要一个域名和一台服务器。先生成访问令牌，保存在只有自己能读的文件里：

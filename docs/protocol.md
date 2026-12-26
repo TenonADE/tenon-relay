@@ -128,3 +128,12 @@ relay 按下面的顺序得到 `publicAddress`，每次登记时查一次：
 ## 版本
 
 不兼容的改动使用新的子协议名，如 `tenon-relay.v2`。控制消息增加新的 `type` 或字段不算不兼容。
+
+## 独立信令协议 tenon-assist.v1
+
+仅 `TENON_RELAY_ASSIST_ONLY=1` 实例接受以下两个入口。普通实例拒绝这两个入口，专用实例拒绝所有数据中继入口。协议版本、配对专用的 `rt-…` 路由 ID 依次放在 WebSocket 子协议列表里。经 TLS 反代时保留子协议和认证头。IP 限速与全局并发上限沿用普通实例设置，待命主机最多使用连接上限的 75%（向上取整），每个 IP 的待命登记数上限取每分钟建连上限。只在可信反代后才启用 `TENON_RELAY_TRUST_PROXY=1`。
+
+1. 电脑连接 `/assist/host`，发送 `Authorization: Tenon-Assist secret="<本配对的路由密钥>"`。服务用现有路由算法验证归属，向电脑回一条 `{"type":"registered"}`。已指定公网 IPv4 时附 `stunAddress`。空闲时通过 ping/pong 续期。不会从公共请求的 Host 解析地址。
+2. 手机连接 `/assist/client`。每条登记只匹配一次，其余并发请求被拒绝。开始交换后最多等待 15 秒。
+3. 双方轮流发送四条二进制消息，依次为已配对 IK 首包和应答、加密的 offer 和 answer。前两条各限 4 KiB，后两条各限 32 KiB。首包必须以 `01 00` 开头。服务检查顺序、大小和时间，两端检查配对身份及加密帧内的消息类型。
+4. 第四条发送完毕立即关闭，电脑再次登记。连接建立后业务数据只走 WebRTC DataChannel。STUN 沿用 UDP 3478，不提供 TURN。

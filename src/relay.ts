@@ -4,12 +4,15 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import { ASSIST_PROTOCOL, MAX_SIGNAL_BYTES, signal, unexpected } from "./assist.js";
 import { CloseCode, MAX_MESSAGE_BYTES, PROTOCOL, type ControlMessage } from "./protocol.js";
 import { resolvePublicAddress } from "./public-address.js";
 import { deriveRouteId } from "./route-auth.js";
 
 export interface RelayOptions {
   accessToken: string;
+  /** 独立的官方信令实例，完全关闭数据转发入口。 */
+  assistOnly?: boolean;
   host: string;
   port: number;
   /** 从 X-Forwarded-For 的最后一项取客户端 IP，只能在反向代理后面开启。 */
@@ -73,11 +76,15 @@ function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number) {
 
 export async function startRelay(options: RelayOptions) {
   const { pairTimeoutMs = 10_000, heartbeatMs = 30_000, stallTimeoutMs = 60_000, log = writeLog } = options;
-  const hosts = new Map<string, { ws: WebSocket; alive: boolean }>();
+  const assist = options.assistOnly === true;
+  const protocol = assist ? ASSIST_PROTOCOL : PROTOCOL;
+  const hosts = new Map<string, { ws: WebSocket; alive: boolean; busy: boolean }>();
   /** 等待主机接通的客户端。调用后完成它的 WebSocket 升级，客户端已断开时返回 undefined。 */
   const waiting = new Map<string, () => WebSocket | undefined>();
   const clientCounts = new Map<string, number>();
   const attempts = new Map<string, number>();
+  // 信令登记需要长期待命，给手机和健康检查保留连接额度。
+  const registeredByIp = new Map<string, number>();
   const sha256 = (text: string) => createHash("sha256").update(text).digest();
   const tokenHash = sha256(options.accessToken);
 
@@ -86,9 +93,9 @@ export async function startRelay(options: RelayOptions) {
     res.writeHead(healthy ? 200 : 404).end(healthy ? "ok\n" : "");
   });
   const wss = new WebSocketServer({
-    noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false,
+    noServer: true, maxPayload: assist ? MAX_SIGNAL_BYTES : MAX_MESSAGE_BYTES, perMessageDeflate: false,
     // 版本不符时也要选一个，否则浏览器直接判定握手失败，读不到关闭码。
-    handleProtocols: offered => offered.has(PROTOCOL) ? PROTOCOL : [...offered][0]!,
+    handleProtocols: offered => offered.has(protocol) ? protocol : [...offered][0]!,
   });
 
   function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
@@ -105,15 +112,21 @@ export async function startRelay(options: RelayOptions) {
   }
 
   function register(ws: WebSocket, routeId: string, requestHost?: string) {
-    const host = { ws, alive: true };
+    const host = { ws, alive: true, busy: false };
     const replaced = hosts.get(routeId);
     hosts.set(routeId, host);
     replaced?.ws.close(CloseCode.Replaced, "replaced");
     ws.on("pong", () => { host.alive = true; });
     ws.once("close", code => {
       if (hosts.get(routeId) === host) hosts.delete(routeId);
-      log("host closed", { route: routeId.slice(0, 9), code });
+      if (!assist) log("host closed", { route: routeId.slice(0, 9), code });
     });
+    if (assist) {
+      // 公共入口不解析来访者指定的 Host，不记录配对路由。
+      ws.on("message", unexpected);
+      ws.send(JSON.stringify({ type: "registered", stunAddress: options.publicAddress }));
+      return;
+    }
     send(ws, { type: "registered" });
     log("host registered", { route: routeId.slice(0, 9), replaced: !!replaced });
     void sendPublicAddress(ws, requestHost);
@@ -155,7 +168,8 @@ export async function startRelay(options: RelayOptions) {
     socket.on("error", () => socket.destroy());
     if (!server.listening) return socket.destroy();
     const path = req.url;
-    if (path !== "/host" && path !== "/data" && path !== "/client") {
+    if (assist ? path !== "/assist/host" && path !== "/assist/client"
+      : path !== "/host" && path !== "/data" && path !== "/client") {
       return refuse(socket, "404 Not Found");
     }
     const [version, id = ""] = (req.headers["sec-websocket-protocol"] ?? "").split(",").map(item => item.trim());
@@ -187,7 +201,35 @@ export async function startRelay(options: RelayOptions) {
       if (count === options.connectsPerMinute + 1) log("rate limited", { ip }); // 每分钟只记一次，避免刷日志。
       return refuse(socket, "429 Too Many Requests");
     }
-    if (version !== PROTOCOL) return reject(CloseCode.UnsupportedVersion, "unsupported relay protocol");
+    if (version !== protocol) return reject(CloseCode.UnsupportedVersion, "unsupported relay protocol");
+    if (assist) {
+      if (path === "/assist/host") {
+        const secret = /^Tenon-Assist secret="([A-Za-z0-9_-]{43})"$/.exec(req.headers.authorization ?? "")?.[1];
+        if (!secret || deriveRouteId(secret) !== id) return reject(CloseCode.RouteDenied, "route denied");
+        const registrations = registeredByIp.get(ip) ?? 0;
+        if (!hosts.has(id) && (hosts.size >= Math.ceil(options.maxConnections * 0.75)
+          || registrations >= options.connectsPerMinute)) return refuse(socket, "429 Too Many Requests");
+        const ws = upgrade(req, socket, head);
+        if (!ws) return;
+        registeredByIp.set(ip, registrations + 1);
+        ws.once("close", () => {
+          const left = registeredByIp.get(ip)! - 1;
+          if (left > 0) registeredByIp.set(ip, left);
+          else registeredByIp.delete(ip);
+        });
+        register(ws, id);
+        return;
+      }
+      const host = hosts.get(id);
+      if (!host || host.ws.readyState !== WebSocket.OPEN) return reject(CloseCode.HostOffline, "host offline");
+      if (host.busy) return reject(CloseCode.RouteFull, "busy");
+      const client = upgrade(req, socket, head);
+      if (client) {
+        host.busy = true;
+        signal(host.ws, client, options.pairTimeoutMs ?? 15_000);
+      }
+      return;
+    }
     if (path === "/data") return reject(CloseCode.InvalidConnectionId, "unknown, expired or used connection id");
 
     if (path === "/host") {
