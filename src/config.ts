@@ -11,7 +11,11 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   const mode = env.TENON_RELAY_ASSIST_ONLY || "0";
   if (mode !== "0" && mode !== "1") throw new Error("TENON_RELAY_ASSIST_ONLY must be 0 or 1");
   const accessToken = env.TENON_RELAY_ACCESS_TOKEN ?? "";
-  if (mode !== "1" && !/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
+  const database = env.TENON_RELAY_DATABASE;
+  const adminToken = env.TENON_RELAY_ADMIN_TOKEN ?? "";
+  if (database && (mode === "1" || accessToken)) throw new Error("TENON_RELAY_DATABASE cannot be combined with legacy relay modes");
+  if (database && !/^[A-Za-z0-9._~+/=-]{32,}$/.test(adminToken)) throw new Error("TENON_RELAY_ADMIN_TOKEN must have at least 32 characters");
+  if (!database && mode !== "1" && !/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
     throw new Error("TENON_RELAY_ACCESS_TOKEN must be at least 32 characters of A-Z a-z 0-9 . _ ~ + / = - (try: openssl rand -hex 32)");
   }
   const trustProxy = env.TENON_RELAY_TRUST_PROXY || "0";
@@ -22,6 +26,10 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   if (publicAddress && !isIPv4(publicAddress)) throw new Error("TENON_RELAY_PUBLIC_ADDRESS must be an IPv4 address");
   const relay = {
     accessToken,
+    ...(database && { service: { database, adminToken, adminPort: integer("TENON_RELAY_ADMIN_PORT", 8790, 0, 65535),
+      ordinaryMonthly: env.TENON_RELAY_PUBLIC_MONTHLY_BYTES ? integer("TENON_RELAY_PUBLIC_MONTHLY_BYTES", 0, 1, Number.MAX_SAFE_INTEGER) : null,
+      ordinaryRate: integer("TENON_RELAY_PUBLIC_BYTES_PER_SECOND", 262144, 1024, 1_073_741_824),
+    } }),
     ...(mode === "1" && { assistOnly: true }),
     host: env.TENON_RELAY_HOST || "127.0.0.1",
     port: integer("TENON_RELAY_PORT", 8787, 0, 65_535),

@@ -8,6 +8,11 @@ services:
     # 端口映射可能改写 UDP 来源地址，STUN 就会返回错误的公网地址。只适用于 Linux。
     network_mode: host
     env_file: ../relay.env
+    volumes:
+      - relay-data:/app/data
     environment:
       # 镜像默认监听 0.0.0.0。使用主机网络时必须改回本机，只让反向代理访问。
       TENON_RELAY_HOST: 127.0.0.1
+
+volumes:
+  relay-data:

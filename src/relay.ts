@@ -7,10 +7,13 @@ import { WebSocket, WebSocketServer } from "ws";
 import { ASSIST_PROTOCOL, MAX_SIGNAL_BYTES, signal, unexpected } from "./assist.js";
 import { CloseCode, MAX_MESSAGE_BYTES, PROTOCOL, type ControlMessage } from "./protocol.js";
 import { resolvePublicAddress } from "./public-address.js";
+import { managedService, type ManagedHost, type ServiceOptions } from "./service.js";
+import { digest } from "./ledger.js";
 import { deriveRouteId } from "./route-auth.js";
 
 export interface RelayOptions {
   accessToken: string;
+  service?: ServiceOptions;
   /** 独立的官方信令实例，完全关闭数据转发入口。 */
   assistOnly?: boolean;
   host: string;
@@ -48,18 +51,26 @@ function refuse(socket: Duplex, status: string) {
 }
 
 /** 单向转发。from 断开后，已收到的消息先发完再关闭 to。 */
-function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number) {
+function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number, debit?: (n: number) => number | false) {
   let stall: NodeJS.Timeout | undefined;
+  let throttle: NodeJS.Timeout | undefined;
+  function resume() {
+    if (throttle || !from.isPaused || to.bufferedAmount > MAX_BACKLOG_BYTES) return;
+    clearTimeout(stall);
+    stall = undefined;
+    from.resume();
+  }
   from.on("message", (data, binary) => {
     if (from.readyState !== WebSocket.OPEN || to.readyState !== WebSocket.OPEN) return;
     if (!binary) return from.close(CloseCode.BinaryOnly, "binary messages only");
-    to.send(data, { binary: true }, () => {
-      if (!from.isPaused || to.bufferedAmount > MAX_BACKLOG_BYTES) return;
-      clearTimeout(stall);
-      stall = undefined;
-      from.resume();
-    });
-    if (to.bufferedAmount <= MAX_BACKLOG_BYTES) return;
+    const wait = debit?.(Array.isArray(data) ? data.reduce((n, part) => n + part.byteLength, 0) : data.byteLength);
+    if (wait === false) return;
+    if (wait) {
+      clearTimeout(throttle);
+      throttle = setTimeout(() => { throttle = undefined; resume(); }, wait);
+    }
+    to.send(data, { binary: true }, resume);
+    if (!throttle && to.bufferedAmount <= MAX_BACKLOG_BYTES) return;
     from.pause();
     // 暂停期间发现不了 from 断开，to 又一直不读时只能靠期限收尾。
     stall ??= setTimeout(() => {
@@ -69,6 +80,7 @@ function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number) {
   });
   from.once("close", () => {
     clearTimeout(stall);
+    clearTimeout(throttle);
     to.resume(); // 暂停中的连接读不到对方的关闭帧。
     to.close(CloseCode.PeerClosed, "peer closed");
   });
@@ -76,11 +88,12 @@ function forward(from: WebSocket, to: WebSocket, stallTimeoutMs: number) {
 
 export async function startRelay(options: RelayOptions) {
   const { pairTimeoutMs = 10_000, heartbeatMs = 30_000, stallTimeoutMs = 60_000, log = writeLog } = options;
-  const assist = options.assistOnly === true;
-  const protocol = assist ? ASSIST_PROTOCOL : PROTOCOL;
-  const hosts = new Map<string, { ws: WebSocket; alive: boolean; busy: boolean }>();
+  const service = options.service && await managedService(options.service);
+  const assistOnly = options.assistOnly === true;
+  type Host = { ws: WebSocket; alive: boolean; busy: boolean; modern: boolean; managed?: ManagedHost };
+  const hosts = new Map<string, Host>();
   /** 等待主机接通的客户端。调用后完成它的 WebSocket 升级，客户端已断开时返回 undefined。 */
-  const waiting = new Map<string, () => WebSocket | undefined>();
+  const waiting = new Map<string, (other?: WebSocket) => void>();
   const clientCounts = new Map<string, number>();
   const attempts = new Map<string, number>();
   // 信令登记需要长期待命，给手机和健康检查保留连接额度。
@@ -93,9 +106,9 @@ export async function startRelay(options: RelayOptions) {
     res.writeHead(healthy ? 200 : 404).end(healthy ? "ok\n" : "");
   });
   const wss = new WebSocketServer({
-    noServer: true, maxPayload: assist ? MAX_SIGNAL_BYTES : MAX_MESSAGE_BYTES, perMessageDeflate: false,
+    noServer: true, maxPayload: assistOnly ? MAX_SIGNAL_BYTES : MAX_MESSAGE_BYTES, perMessageDeflate: false,
     // 版本不符时也要选一个，否则浏览器直接判定握手失败，读不到关闭码。
-    handleProtocols: offered => offered.has(protocol) ? protocol : [...offered][0]!,
+    handleProtocols: offered => [...offered][0]!,
   });
 
   function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
@@ -111,8 +124,8 @@ export async function startRelay(options: RelayOptions) {
     if (address && ws.readyState === WebSocket.OPEN) send(ws, { type: "publicAddress", address });
   }
 
-  function register(ws: WebSocket, routeId: string, requestHost?: string) {
-    const host = { ws, alive: true, busy: false };
+  function register(ws: WebSocket, routeId: string, assist: boolean, requestHost?: string, modern = false, hash?: string) {
+    const host: Host = { ws, alive: true, busy: false, modern };
     const replaced = hosts.get(routeId);
     hosts.set(routeId, host);
     replaced?.ws.close(CloseCode.Replaced, "replaced");
@@ -127,13 +140,16 @@ export async function startRelay(options: RelayOptions) {
       ws.send(JSON.stringify({ type: "registered", stunAddress: options.publicAddress }));
       return;
     }
-    send(ws, { type: "registered" });
+    if (service) host.managed = service.register(routeId, hash, ws);
+    else send(ws, { type: "registered" });
     log("host registered", { route: routeId.slice(0, 9), replaced: !!replaced });
-    void sendPublicAddress(ws, requestHost);
+    if (!service || options.publicAddress) void sendPublicAddress(ws, requestHost);
   }
 
   /** 主机接通前不回应升级请求，客户端此时发不出消息，也就没有数据要缓存。 */
-  function wait(req: IncomingMessage, socket: Duplex, head: Buffer, host: WebSocket, routeId: string) {
+  function wait(req: IncomingMessage, socket: Duplex, head: Buffer, host: Host, routeId: string, rtc: boolean) {
+    const ticket = !rtc && service && host.managed ? service.ticket(host.managed) : undefined;
+    if (ticket?.limited) return refuse(socket, "429 Too Many Requests");
     clientCounts.set(routeId, (clientCounts.get(routeId) ?? 0) + 1);
     const connectionId = randomBytes(32).toString("base64url");
     const drop = () => { socket.destroy(); };
@@ -148,6 +164,7 @@ export async function startRelay(options: RelayOptions) {
     }
     const timer = setTimeout(() => {
       log("host timeout", { route: routeId.slice(0, 9) });
+      ticket?.failed();
       accept()?.close(CloseCode.HostTimeout, "host did not connect");
     }, pairTimeoutMs);
     // 保持读取才能发现客户端断开。升级完成前就发数据的不是合规客户端。
@@ -159,8 +176,27 @@ export async function startRelay(options: RelayOptions) {
       else clientCounts.delete(routeId);
       log("client closed", { route: routeId.slice(0, 9) });
     });
-    waiting.set(connectionId, accept);
-    send(host, { type: "incoming", connectionId });
+    waiting.set(connectionId, other => {
+      const client = accept();
+      if (!server.listening) return; // 统一由 shutdown 以 1001 关闭，等待中的连接也一样。
+      if (!client || !other) {
+        (client ?? other)?.close(CloseCode.PeerClosed, "peer closed");
+        return;
+      }
+      if (rtc) {
+        signal(other, client, options.pairTimeoutMs ?? 15_000, true);
+        return;
+      }
+      const debit = ticket?.attach(client, other);
+      if (ticket && !debit) {
+        client.close(CloseCode.PeerClosed, "registration changed");
+        other.close(CloseCode.PeerClosed, "registration changed");
+        return;
+      }
+      forward(client, other, stallTimeoutMs, debit);
+      forward(other, client, stallTimeoutMs, debit);
+    });
+    send(host.ws, { type: "incoming", connectionId, channel: rtc ? "signal" : ticket?.channel });
     log("client waiting", { route: routeId.slice(0, 9) });
   }
 
@@ -168,8 +204,10 @@ export async function startRelay(options: RelayOptions) {
     socket.on("error", () => socket.destroy());
     if (!server.listening) return socket.destroy();
     const path = req.url;
-    if (assist ? path !== "/assist/host" && path !== "/assist/client"
-      : path !== "/host" && path !== "/data" && path !== "/client") {
+    const assist = path === "/assist/host" || path === "/assist/client";
+    const protocol = assist ? ASSIST_PROTOCOL : PROTOCOL;
+    if (assist ? !assistOnly && !service
+      : assistOnly || (path !== "/host" && path !== "/data" && path !== "/client" && !(service && path === "/signal"))) {
       return refuse(socket, "404 Not Found");
     }
     const [version, id = ""] = (req.headers["sec-websocket-protocol"] ?? "").split(",").map(item => item.trim());
@@ -177,14 +215,7 @@ export async function startRelay(options: RelayOptions) {
     // 有效的连接 ID 来自已认证的控制连接，不计入建连频率，免得手机重连拖累主机。
     const accept = version === PROTOCOL && path === "/data" ? waiting.get(id) : undefined;
     if (accept) {
-      const client = accept();
-      const host = upgrade(req, socket, head);
-      if (client && host) {
-        forward(client, host, stallTimeoutMs);
-        forward(host, client, stallTimeoutMs);
-      } else {
-        (client ?? host)?.close(CloseCode.PeerClosed, "peer closed");
-      }
+      accept(upgrade(req, socket, head));
       return;
     }
 
@@ -207,7 +238,7 @@ export async function startRelay(options: RelayOptions) {
         const secret = /^Tenon-Assist secret="([A-Za-z0-9_-]{43})"$/.exec(req.headers.authorization ?? "")?.[1];
         if (!secret || deriveRouteId(secret) !== id) return reject(CloseCode.RouteDenied, "route denied");
         const registrations = registeredByIp.get(ip) ?? 0;
-        if (!hosts.has(id) && (hosts.size >= Math.ceil(options.maxConnections * 0.75)
+        if (!hosts.has("assist:" + id) && (hosts.size >= Math.ceil(options.maxConnections * 0.75)
           || registrations >= options.connectsPerMinute)) return refuse(socket, "429 Too Many Requests");
         const ws = upgrade(req, socket, head);
         if (!ws) return;
@@ -217,10 +248,10 @@ export async function startRelay(options: RelayOptions) {
           if (left > 0) registeredByIp.set(ip, left);
           else registeredByIp.delete(ip);
         });
-        register(ws, id);
+        register(ws, "assist:" + id, true);
         return;
       }
-      const host = hosts.get(id);
+      const host = hosts.get("assist:" + id);
       if (!host || host.ws.readyState !== WebSocket.OPEN) return reject(CloseCode.HostOffline, "host offline");
       if (host.busy) return reject(CloseCode.RouteFull, "busy");
       const client = upgrade(req, socket, head);
@@ -233,25 +264,39 @@ export async function startRelay(options: RelayOptions) {
     if (path === "/data") return reject(CloseCode.InvalidConnectionId, "unknown, expired or used connection id");
 
     if (path === "/host") {
-      const [, token, secret] = /^Tenon-Relay token="([^"]+)", secret="([^"]+)"$/.exec(req.headers.authorization ?? "") ?? [];
-      if (!token || !secret || !timingSafeEqual(sha256(token), tokenHash)) {
+      const modern = req.headers["x-tenon-relay-service"] === "1";
+      const [, token, secret] = /^Tenon-Relay token="([^"]*)", secret="([^"]+)"$/.exec(req.headers.authorization ?? "") ?? [];
+      if (!secret || (service ? !modern : !token || !timingSafeEqual(sha256(token), tokenHash))) {
         return reject(CloseCode.Unauthorized, "invalid access token");
       }
       if (deriveRouteId(secret) !== id) return reject(CloseCode.RouteDenied, "route secret does not match");
+      const registrations = registeredByIp.get(ip) ?? 0;
+      if (service && !hosts.has(id) && (hosts.size >= Math.ceil(options.maxConnections * 0.75)
+        || registrations >= options.connectsPerMinute)) return refuse(socket, "429 Too Many Requests");
       const ws = upgrade(req, socket, head);
-      if (ws) register(ws, id, req.headers.host);
+      if (ws) {
+        if (service) {
+          registeredByIp.set(ip, registrations + 1);
+          ws.once("close", () => {
+            const left = registeredByIp.get(ip)! - 1;
+            if (left) registeredByIp.set(ip, left); else registeredByIp.delete(ip);
+          });
+        }
+        register(ws, id, false, req.headers.host, modern, token ? digest(token) : undefined);
+      }
       return;
     }
 
     const host = hosts.get(id);
     if (!host) return reject(CloseCode.HostOffline, "host offline");
     if ((clientCounts.get(id) ?? 0) >= options.connectionsPerRoute) return reject(CloseCode.RouteFull, "too many connections");
-    wait(req, socket, head, host.ws, id);
+    if (path === "/signal" && !host.modern) return reject(CloseCode.UnsupportedVersion, "signal unavailable");
+    wait(req, socket, head, host, id, path === "/signal");
   });
 
   server.maxConnections = options.maxConnections;
   server.listen(options.port, options.host);
-  await once(server, "listening");
+  await once(server, "listening").catch(async error => { await service?.close(); throw error; });
   const { port } = server.address() as AddressInfo;
   log("listening", { host: options.host, port });
 
@@ -285,7 +330,8 @@ export async function startRelay(options: RelayOptions) {
     }, SHUTDOWN_GRACE_MS);
     await closed;
     clearTimeout(force);
+    await service?.close();
   }
 
-  return { port, close: () => closing ??= shutdown() };
+  return { port, adminPort: service?.adminPort, close: () => closing ??= shutdown() };
 }

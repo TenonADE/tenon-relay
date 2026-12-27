@@ -3,3 +3,6 @@ dist/
 coverage/
 *.tsbuildinfo
 relay.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
