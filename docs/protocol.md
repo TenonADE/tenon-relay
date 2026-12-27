@@ -1,6 +1,6 @@
 # relay 协议 v1
 
-主机（daemon）和客户端（手机）各自连到 relay，由 relay 接成一条透明的二进制通道。通道内是 `tenon-protocol` 的 `docs/connection.md` 定义的 Noise 握手和加密帧，与局域网直连相同。
+主机是被连接电脑的 daemon，接入方可以是手机、平板、桌面或另一台电脑的 daemon。每台主机独立登记。下图描述已知地址和 WebRTC 打洞均失败后的加密转发。通道内使用 `tenon-protocol` 的 `docs/connection.md` 定义的 Noise 握手和加密帧。
 
 ```mermaid
 sequenceDiagram
@@ -18,7 +18,7 @@ sequenceDiagram
     P->>D: Noise 首包，此后原样转发
 ```
 
-## 三种连接
+## 连接入口
 
 地址是用户填写的 `wss://<域名>` 加下表路径。路径和查询参数里不放任何 ID、令牌或密钥。
 
@@ -26,7 +26,8 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | `/host` | daemon，常驻一条控制连接 | `tenon-relay.v1, <routeId>` | `Authorization`，见下文 |
 | `/data` | daemon，每个客户端一条 | `tenon-relay.v1, <connectionId>` | 无 |
-| `/client` | 手机 | `tenon-relay.v1, <routeId>` | 无 |
+| `/signal` | 接入方，仅管理模式，设备握手和打洞信令 | `tenon-relay.v1, <routeId>` | 无 |
+| `/client` | 接入方，直连失败后的业务中转 | `tenon-relay.v1, <routeId>` | 无 |
 
 子协议列表必须恰好按这个顺序给出两项，第一项是协议版本，第二项是 ID。relay 选中 `tenon-relay.v1` 作为回应。浏览器不能自定义请求头，但能传子协议，所以各端写法一致：
 
@@ -53,7 +54,7 @@ WebSocketChannel.connect(Uri.parse('$relay/client'), protocols: ['tenon-relay.v1
 
 ## 主机
 
-1. 连接 `/host`，带上请求头。参数顺序、逗号后的一个空格和引号都要与下面一致：
+1. 连接 `/host`。管理模式另需 `X-Tenon-Relay-Service: 1`，普通中转令牌留空。认证头参数顺序、空格和引号须符合下列格式。
 
    ```text
    Authorization: Tenon-Relay token="<relay 访问令牌>", secret="<路由密钥>"
@@ -131,9 +132,17 @@ relay 按下面的顺序得到 `publicAddress`，每次登记时查一次：
 
 ## 独立信令协议 tenon-assist.v1
 
-仅 `TENON_RELAY_ASSIST_ONLY=1` 实例接受以下两个入口。普通实例拒绝这两个入口，专用实例拒绝所有数据中继入口。协议版本、配对专用的 `rt-…` 路由 ID 依次放在 WebSocket 子协议列表里。经 TLS 反代时保留子协议和认证头。IP 限速与全局并发上限沿用普通实例设置，待命主机最多使用连接上限的 75%（向上取整），每个 IP 的待命登记数上限取每分钟建连上限。只在可信反代后才启用 `TENON_RELAY_TRUST_PROXY=1`。
+管理实例和 `TENON_RELAY_ASSIST_ONLY=1` 接受以下两个入口。旧版单密钥实例拒绝这两个入口，专用实例拒绝所有数据中继入口。协议版本、配对专用的 `rt-…` 路由 ID 依次放在 WebSocket 子协议列表里。经 TLS 反代时保留子协议和认证头。IP 限速与全局并发上限沿用普通实例设置，待命主机最多使用连接上限的 75%（向上取整），每个 IP 的待命登记数上限取每分钟建连上限。只在可信反代后才启用 `TENON_RELAY_TRUST_PROXY=1`。
 
 1. 电脑连接 `/assist/host`，发送 `Authorization: Tenon-Assist secret="<本配对的路由密钥>"`。服务用现有路由算法验证归属，向电脑回一条 `{"type":"registered"}`。已指定公网 IPv4 时附 `stunAddress`。空闲时通过 ping/pong 续期。不会从公共请求的 Host 解析地址。
 2. 手机连接 `/assist/client`。每条登记只匹配一次，其余并发请求被拒绝。开始交换后最多等待 15 秒。
 3. 双方轮流发送四条二进制消息，依次为已配对 IK 首包和应答、加密的 offer 和 answer。前两条各限 4 KiB，后两条各限 32 KiB。首包必须以 `01 00` 开头。服务检查顺序、大小和时间，两端检查配对身份及加密帧内的消息类型。
 4. 第四条发送完毕立即关闭，电脑再次登记。连接建立后业务数据只走 WebRTC DataChannel。STUN 沿用 UDP 3478，不提供 TURN。
+
+## 多密钥服务
+
+由 X-Tenon-Relay-Service: 1 的主机声明支持分档。控制消息的类型取自 protocol/schema/v1/relay.schema.json。运行 protocol 的 pnpm gen 后将 ts/src/generated/relay.ts 同步到本仓 src/generated/relay.ts，测试核对两份一致。镜像无需依赖协议仓。
+
+主机 token 留空表示普通登记。校验路由归属后，registered 可以含 tier、keyStatus、remainingBytes 和 renewsAt；额度、状态改变会再次通知。incoming.channel 为 signal、ordinary 或 full。主机只接受本机已请求完整且服务端确认的完整档位，普通档不能凭客户端自报升级。到期、用尽、停用或换发时重建业务通道，不撤销设备配对。
+
+/signal 的子协议和路由同 /client，通过新的 /data 连接完成一次协商。只允许设备握手及 OpenDirectChannel 一问一答，首帧可为 01 00 或 01 01，信令不计入中转。旧版 /assist 仍严格限制为 01 00。普通和完整中转均不提供 TURN。

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tenon Relay · 中继管理</title>
+<link rel="stylesheet" href="/admin.css">
+<script type="module" src="/admin.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="M5 5h22v7h-7v15h-8V12H5zM12 5v7h8V5"/></svg>Tenon Relay</div>
+  <button id="logout" hidden>退出管理</button>
+</header>
+<main>
+  <section class="surface login" id="login">
+    <h1>中继管理</h1>
+    <p>使用这台服务器的管理员凭据登录。完整中继密钥仅用于连接。</p>
+    <form id="signIn"><label>管理员凭据<input id="secret" type="password" autocomplete="off" required></label>
+      <button class="primary">登录</button>
+    </form>
+    <p class="error" id="loginError" role="alert"></p>
+  </section>
+  <div id="view" hidden>
+    <div class="title"><div><h1>中继用量</h1><p id="stamp"></p></div><button class="primary" id="add">＋ 签发密钥</button></div>
+    <p role="alert" class="error" id="alert"></p>
+    <section class="surface figures" aria-label="完整中转概况" id="figures"></section>
+    <div class="bar"><h2>完整中继密钥</h2><input type="search" placeholder="搜索名称或编号" aria-label="搜索密钥" id="query"></div>
+    <section class="surface table">
+      <table aria-label="密钥明细">
+        <thead><tr><th>名称</th><th>状态</th><th>在线 / 登记电脑</th><th>中转连接</th><th>当前速率</th><th>本月用量 / 上限</th><th>今日失败</th><th>操作</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty">还没有密钥。可以给团队共用一把，也可以按人签发。</p>
+    </section>
+    <h2>普通中转</h2>
+    <section class="surface figures" id="ordinary"></section>
+    <footer>按 UTC 自然月统计两个方向实际转出的密文字节。速率为最近 10 秒平均值。配对、信令和直连不扣流量。失败次数只计中转建连失败。</footer>
+  </div>
+</main>
+<dialog id="edit">
+  <form id="editor"><h2 id="heading">签发密钥</h2>
+    <label>名称<input id="name" required maxlength="64" placeholder="例如，设计组共用" autocomplete="off"></label>
+    <p id="info">使用同一把密钥的电脑共享额度。</p>
+    <details id="advanced"><summary>高级设置</summary>
+      <label>每月完整中转流量（GiB）<input type="number" min="0.001" max="8388607" step="0.001" id="quota" placeholder="默认不限"></label>
+      <label>有效期至（本地时间）<input type="datetime-local" id="expires"></label>
+      <p>留空表示不限制。额度用完或密钥到期后仍可普通中转。</p>
+    </details>
+    <p class="error" id="editError" role="alert"></p>
+    <div class="controls" id="manage" hidden><button type="button" id="toggle"></button><button type="button" id="rotate">换发密钥</button></div>
+    <div class="controls"><button type="button" id="cancel">取消</button><button class="primary" id="submit">签发</button></div>
+  </form>
+</dialog>
+<dialog id="created">
+  <h2>请保存完整中继密钥</h2>
+  <p>只显示这一次。通过可信渠道交给使用者，在被连接电脑的中继设置里填写。</p>
+  <input id="token" readonly aria-label="新密钥" autocomplete="off" spellcheck="false">
+  <div class="controls"><button id="done">关闭</button><button id="copy" class="primary">复制密钥</button></div>
+</dialog>
+</body></html>

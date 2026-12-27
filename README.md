@@ -1,6 +1,6 @@
 # tenon-relay
 
-可自建的转发服务。手机与电脑直连不通时，两边都连到 relay，由它原样转发端到端加密的数据。没有账号，不存数据，不写库。一个进程，转发服务默认只监听本机，由反向代理提供 `wss://`。
+可自建的转发服务。手机与电脑直连不通时，两边都连到 relay，由它原样转发端到端加密的数据。没有账号。管理模式只在本机 SQLite 保存密钥摘要、登记电脑的路由摘要和聚合统计。一个进程，转发服务默认只监听本机，由反向代理提供 `wss://`。
 
 同一个进程还在 UDP 3478 提供 STUN，手机和电脑打洞前用它查询自己的公网地址。不提供 TURN。
 
@@ -16,9 +16,20 @@
 
 控制了 relay 的人可以断开连接、统计流量，但读不到内容，也冒充不了已配对的设备。日志只记事件、关闭码、被拒绝或限速的 IP 和路由 ID 的前几位。STUN 的日志不记来源地址。relay 自己的主机名和公网地址也不写进日志。
 
-## 仅提供辅助直连
+## 一套服务，多个密钥
 
-默认模式保留原有自建数据中继逻辑。若要部署类似 `wss://relay.tenon.fans` 的辅助直连协调服务，请启动单独实例，不要在原有自建数据中继实例上直接开启。
+官方和自建使用同一程序。各电脑独立选择中继域名，默认使用 WSS 443。扫码或粘贴邀请链接支持跨网配对。每台接入设备先试已知地址和 WebRTC，失败后才通过目标电脑的 `/client` 中转。普通中转传输对话文字与工具摘要，不传附件或终端。完整中转只需在被连接电脑的 daemon 中输入此实例签发的密钥。
+
+管理后台只在服务器的 127.0.0.1 监听。到远端服务器时使用 SSH 隧道，例如 `ssh -N -L 8790:127.0.0.1:8790 user@relay.example.com`。本机打开 `http://127.0.0.1:8790/`，输入独立管理员凭据。不要把此端口放进公网反代。退出或刷新后重新登录，浏览器不持久化凭据。
+
+1. 填名称签发新密钥。32 字符随机值只显示一次，复制后通过可信渠道单独发给使用者。完整密钥不能登录后台，也不能代替配对。
+2. 多人共用一把会共享统计、额度和停用状态。按人签发则可各自管理。高级设置可指定 UTC 自然月额度和到期时间，留空即不限。每个方向每段出站密文计一次，配对信令和直连免计。额度不足一帧时整帧不转发、不扣量，结束该档业务连接，重新连接走普通策略。提额或新周期恢复资格，保留配对。
+3. 停用会关闭这把密钥的完整通道；恢复后重新验证。换发让原值立即失效，原有统计与本期用量不清零。后台展示密钥数、去重登记电脑、在线数、当前连接、速率、累计及本月流量和今日建连失败。匿名用量单独计算，服务器不能读取正文，普通档的功能限制由 daemon 执行，站点须另外设出口保护。
+4. SQLite 文件和同目录的 WAL 是持久数据。部署只运行单个服务进程，保留数据库目录和管理员凭据。没有部署要求的情况下不要直接更改既有 relay.env。
+
+## 兼容仅辅助直连
+
+新管理模式同时接受旧版辅助直连。仅提供旧版信令时可以继续使用独立模式。
 
 开启 `TENON_RELAY_ASSIST_ONLY=1` 后，服务默认绑定 `127.0.0.1`，无需配置访问令牌，只转发 `/assist/host` 与 `/assist/client` 的 WebSocket 握手和加密信令，并禁用普通 `/host`、`/client` 与 `/data` 路径。
 
@@ -35,10 +46,10 @@ TENON_RELAY_PORT=8788
 
 ## 部署
 
-需要一个域名和一台服务器。先生成访问令牌，保存在只有自己能读的文件里：
+需要一个域名和一台服务器。首次部署时生成独立管理员凭据。以下命令只适用于没有 relay.env 的目录。
 
 ```sh
-(umask 077; sed "s/^TENON_RELAY_ACCESS_TOKEN=$/&$(openssl rand -hex 32)/" deploy/relay.env.example > relay.env)
+(set -C; umask 077; sed "s/^TENON_RELAY_ADMIN_TOKEN=$/&$(openssl rand -hex 32)/" deploy/relay.env.example > relay.env)
 ```
 
 在 Linux 服务器上用 Docker Compose 运行，配置见 [compose.yaml](deploy/compose.yaml)：
@@ -52,14 +63,14 @@ docker compose -f deploy/compose.yaml up -d --build
 ```sh
 docker build -t tenon-relay .
 docker run -d --name tenon-relay --restart unless-stopped --network host \
-  --env-file relay.env -e TENON_RELAY_HOST=127.0.0.1 tenon-relay
+  --env-file relay.env -v tenon-relay-data:/app/data -e TENON_RELAY_HOST=127.0.0.1 tenon-relay
 ```
 
 或者直接用 Node.js 24 和 pnpm 运行。`@tenonade/protocol` 只有测试用到，单独检出本仓库也能构建：
 
 ```sh
 pnpm install --frozen-lockfile && pnpm build
-node --env-file=relay.env dist/main.js
+TENON_RELAY_DATABASE=./data/relay.sqlite node --env-file=relay.env dist/main.js
 ```
 
 再配置反向代理，示例见 [Caddyfile](deploy/Caddyfile) 和 [nginx.conf](deploy/nginx.conf)。最后检查：
@@ -79,7 +90,7 @@ curl https://relay.example.com/healthz   # 返回 ok
 3. 服务器有多个公网 IP 时，把 `TENON_RELAY_STUN_HOST` 设为域名解析到的那个（填了 `TENON_RELAY_PUBLIC_ADDRESS` 时与它相同），否则回包可能从另一个 IP 发出，被客户端丢弃。
 4. 3478 已被同一台服务器上的 coturn 占用时，把 `TENON_RELAY_STUN_PORT` 设为 `off`，由 coturn 回答查询。它默认就提供 STUN，用下面的命令确认即可。
 
-电脑登记时，relay 把自己的公网 IPv4 告诉它，再由它转告手机。这样电脑开着代理的 Fake-IP、域名被解析成 `198.18.x.x` 时，STUN 仍然可用。relay 默认解析电脑访问它用的域名（请求的 `Host` 头），只采用公网地址：
+管理模式与独立辅助直连模式不解析访客指定的 `Host`。客户端默认用中继域名查询 STUN。配置 `TENON_RELAY_PUBLIC_ADDRESS` 后服务会在登记时下发这个 IPv4，即使电脑开着 Fake-IP 代理也能使用它。只有旧版单令牌模式会尝试自动解析登记请求的 `Host`。
 
 | 部署方式 | 要做什么 |
 | --- | --- |
@@ -104,7 +115,7 @@ STUN 返回的是它看到的来源地址，所以 Docker 要用主机网络。�
 
 ```sh
 docker run -d --name tenon-relay --restart unless-stopped --env-file relay.env \
-  -p 127.0.0.1:8787:8787 -p 0.0.0.0:3478:3478/udp tenon-relay
+  -v tenon-relay-data:/app/data -p 127.0.0.1:8787:8787 -p 0.0.0.0:3478:3478/udp tenon-relay
 ```
 
 部署后，从服务器以外的网络用 coturn 自带的工具检查，返回的地址应与 `curl -4 https://ifconfig.me` 相同。经过 CDN 时，把域名换成服务器的公网 IPv4：
@@ -119,7 +130,12 @@ STUN 不认证，任何人都能查询自己的地址。响应最多比请求多
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `TENON_RELAY_ACCESS_TOKEN` | 无，必填 | 主机登记时出示，至少 32 个字符。缺少时拒绝启动 |
+| `TENON_RELAY_DATABASE` | 未开启 | 管理模式的数据库文件。Docker 示例为 /app/data/relay.sqlite，使用持久卷 |
+| `TENON_RELAY_ADMIN_TOKEN` | 无 | 开启管理模式时必需，至少 32 字符，与中继密钥分开 |
+| `TENON_RELAY_ADMIN_PORT` | 8790 | 只在 127.0.0.1 接受管理员访问 |
+| `TENON_RELAY_PUBLIC_MONTHLY_BYTES` | 不限 | 普通通道全站每月出站字节上限。示例配置为 100 GiB，按预算调整 |
+| `TENON_RELAY_PUBLIC_BYTES_PER_SECOND` | 262144 | 普通中转每个路由的持续速率。允许突发一帧或两秒流量，随后暂停读取直到额度恢复 |
+| `TENON_RELAY_ACCESS_TOKEN` | 兼容旧部署 | 原单密钥模式，不与管理模式共用。原有配置和 32 字符以上令牌继续有效 |
 | `TENON_RELAY_HOST` | `127.0.0.1` | 监听地址，镜像里是 `0.0.0.0` |
 | `TENON_RELAY_PORT` | `8787` | 监听端口，`0` 为随机端口 |
 | `TENON_RELAY_TRUST_PROXY` | `0` | 设为 `1` 时，取 `X-Forwarded-For` 的最后一项作为客户端 IP |
@@ -128,7 +144,7 @@ STUN 不认证，任何人都能查询自己的地址。响应最多比请求多
 | `TENON_RELAY_MAX_CONNECTIONS` | `1000` | 整个进程的连接总数上限，达到后直接拒绝新连接 |
 | `TENON_RELAY_STUN_PORT` | `3478` | STUN 的 UDP 端口，`off` 为关闭，`0` 为随机端口。手机和电脑固定使用 3478，改掉后要由防火墙或路由器把 3478 转过来 |
 | `TENON_RELAY_STUN_HOST` | `::` | STUN 的监听 IP，`::` 同时接收 IPv4 和 IPv6。系统停用了 IPv6 时改为 `0.0.0.0` |
-| `TENON_RELAY_PUBLIC_ADDRESS` | 自动得到 | 告诉电脑的公网 IPv4，供 STUN 使用。经过 CDN 或服务器上解析不对时填写，见 [STUN](#stun)。不是 IPv4 时拒绝启动 |
+| `TENON_RELAY_PUBLIC_ADDRESS` | 未指定 | 提供给电脑的 STUN 公网 IPv4。使用 CDN 或 Fake-IP 时请显式填写 |
 
 端口被占用时拒绝启动，并在错误里写明是哪个端口。
 
@@ -140,7 +156,7 @@ STUN 不认证，任何人都能查询自己的地址。响应最多比请求多
 
 ## 升级
 
-拉取新版本，重新构建，再替换进程。数据都在内存里，不需要备份或迁移：
+升级前确认管理实例已挂载持久卷，保留数据库目录、同目录的 WAL 和管理员凭据。要备份时请停服复制整个数据目录或使用 SQLite 在线备份。新容器必须继续挂载原来的卷。命令示例仅用于相同部署方式的升级。
 
 ```sh
 git pull && docker compose -f deploy/compose.yaml up -d --build
@@ -148,7 +164,7 @@ git pull && docker compose -f deploy/compose.yaml up -d --build
 
 不用 Compose 时，重新构建镜像，`docker rm -f tenon-relay` 后再执行上面的 `docker run`。重启会断开所有连接，由电脑和手机自行重连。`docker stop` 发送 `SIGTERM`，relay 通知各连接后退出，最多等 3 秒。
 
-## 更换令牌
+## 旧版单密钥部署更换令牌
 
 1. 生成新令牌，改掉 `relay.env` 里的 `TENON_RELAY_ACCESS_TOKEN`。
 2. 重建容器或重启进程。旧令牌立即失效，已有连接全部断开。
