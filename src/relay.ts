@@ -101,7 +101,24 @@ export async function startRelay(options: RelayOptions) {
   const sha256 = (text: string) => createHash("sha256").update(text).digest();
   const tokenHash = sha256(options.accessToken);
 
+  function clientIp(req: IncomingMessage) {
+    const forwarded = options.trustProxy && req.headers["x-forwarded-for"];
+    return (forwarded && String(forwarded).split(",").at(-1)?.trim()) || req.socket.remoteAddress || "unknown";
+  }
+
   const server = createServer({ keepAlive: true, keepAliveInitialDelay: 30_000 }, (req, res) => {
+    const path = req.url?.split("?", 1)[0] ?? "";
+    if (service?.publicAdmin && (path === "/admin" || path.startsWith("/admin/"))) {
+      if (!options.trustProxy || req.headers["x-forwarded-proto"] !== "https") {
+        res.writeHead(403).end("HTTPS required");
+        return;
+      }
+      if (path === "/admin") {
+        res.writeHead(308, { Location: "/admin/" }).end();
+        return;
+      }
+      return service.publicAdmin(req, res, path.slice("/admin".length), clientIp(req));
+    }
     const healthy = req.url === "/healthz";
     res.writeHead(healthy ? 200 : 404).end(healthy ? "ok\n" : "");
   });
@@ -219,8 +236,7 @@ export async function startRelay(options: RelayOptions) {
       return;
     }
 
-    const forwarded = options.trustProxy && req.headers["x-forwarded-for"];
-    const ip = forwarded ? String(forwarded).split(",").at(-1)!.trim() : req.socket.remoteAddress ?? "";
+    const ip = clientIp(req);
     function reject(code: number, reason: string) {
       log("rejected", { path, code, reason, ip });
       upgrade(req, socket, head)?.close(code, reason);

@@ -18,6 +18,8 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   if (!database && mode !== "1" && !/^[A-Za-z0-9._~+/=-]{32,}$/.test(accessToken)) {
     throw new Error("TENON_RELAY_ACCESS_TOKEN must be at least 32 characters of A-Z a-z 0-9 . _ ~ + / = - (try: openssl rand -hex 32)");
   }
+  const publicAdmin = env.TENON_RELAY_PUBLIC_ADMIN ?? "1";
+  if (publicAdmin !== "0" && publicAdmin !== "1") throw new Error("TENON_RELAY_PUBLIC_ADMIN must be 0 or 1");
   const trustProxy = env.TENON_RELAY_TRUST_PROXY || "0";
   if (trustProxy !== "0" && trustProxy !== "1") throw new Error("TENON_RELAY_TRUST_PROXY must be 0 or 1");
   const stunHost = env.TENON_RELAY_STUN_HOST || "::";
@@ -26,7 +28,7 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
   if (publicAddress && !isIPv4(publicAddress)) throw new Error("TENON_RELAY_PUBLIC_ADDRESS must be an IPv4 address");
   const relay = {
     accessToken,
-    ...(database && { service: { database, adminToken, adminPort: integer("TENON_RELAY_ADMIN_PORT", 8790, 0, 65535),
+    ...(database && { service: { database, adminToken, publicAdmin: publicAdmin === "1", adminPort: integer("TENON_RELAY_ADMIN_PORT", 8790, 0, 65535),
       ordinaryMonthly: env.TENON_RELAY_PUBLIC_MONTHLY_BYTES ? integer("TENON_RELAY_PUBLIC_MONTHLY_BYTES", 0, 1, Number.MAX_SAFE_INTEGER) : null,
       ordinaryRate: integer("TENON_RELAY_PUBLIC_BYTES_PER_SECOND", 262144, 1024, 1_073_741_824),
     } }),
