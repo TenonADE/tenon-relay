@@ -6,6 +6,7 @@ import { MAX_MESSAGE_BYTES } from "./protocol.js";
 export interface ServiceOptions {
   database: string;
   adminPort: number;
+  publicAdmin?: boolean;
   adminToken: string;
   ordinaryMonthly: number | null;
   ordinaryRate: number;
@@ -68,6 +69,7 @@ export async function managedService(options: ServiceOptions) {
   clock.unref();
   return {
     adminPort: admin.port,
+    publicAdmin: options.publicAdmin === false ? undefined : admin.handle,
     register(route: string, hash: string | undefined, ws: WebSocket) {
       const host: Host = { route, hash, ws, key: 0, last: "" };
       hosts.add(host);

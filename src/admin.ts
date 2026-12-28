@@ -1,11 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { digest, InputError, type Ledger } from "./ledger.js";
 
-// 独立的回环端口，与公网的 /host 和 /client 没有共用的请求处理入口。
+// 本机根路径和 HTTPS /admin/ 共用页面与认证，公网限速独立于本机入口。
 export async function startAdmin(port: number, token: string, ledger: Ledger,
   report: () => unknown, changed: () => void) {
   const expected = Buffer.from(digest("Bearer " + token));
@@ -15,8 +15,8 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
       bytes: readFileSync(new URL("../admin/" + name, import.meta.url)),
     },
   ]));
-  const server = createServer({ requestTimeout: 10_000, maxHeaderSize: 8192 }, async (req, res) => {
-    const path = req.url ?? "";
+  const failures = new Map<string, { count: number; until: number }>();
+  async function handle(req: IncomingMessage, res: ServerResponse, path: string, ip?: string) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -29,9 +29,19 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
     const reply = (status: number, value: unknown) => {
       res.writeHead(status, { "Content-Type": "application/json;charset=utf-8" }).end(JSON.stringify(value));
     };
+    if (!path.startsWith("/api/")) return reply(404, { error: "无此操作" });
+    const now = Date.now();
+    const previous = ip && failures.get(ip);
+    const count = previous && previous.until > now ? previous.count : 0;
+    if (previous && count >= 5) {
+      res.setHeader("Retry-After", Math.ceil((previous.until - now) / 1000));
+      return reply(429, { error: "登录失败次数过多，请稍后再试" });
+    }
     if (!timingSafeEqual(expected, Buffer.from(digest(req.headers.authorization ?? "")))) {
+      if (ip) failures.set(ip, { count: count + 1, until: now + 60_000 });
       return reply(401, { error: "管理员凭据无效" });
     }
+    if (ip) failures.delete(ip);
     try {
       if (path === "/api/keys" && req.method === "GET") return reply(200, report());
       const action = /^\/api\/keys\/(\d+)\/(enable|disable|rotate|policy)$/.exec(path);
@@ -52,12 +62,20 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
       if (error instanceof InputError || error instanceof SyntaxError) return reply(400, { error: error.message });
       reply(500, { error: "保存失败，请检查数据库" });
     }
-  });
+  }
+  const server = createServer({ requestTimeout: 10_000, maxHeaderSize: 8192 },
+    (req, res) => handle(req, res, req.url ?? ""));
   server.listen(port, "127.0.0.1");
   await once(server, "listening");
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, entry] of failures) if (entry.until <= now) failures.delete(ip);
+  }, 60_000);
   return {
+    handle,
     port: (server.address() as AddressInfo).port,
     async close() {
+      clearInterval(sweep);
       const closed = once(server, "close");
       server.close();
       server.closeAllConnections();

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { Ledger, digest } from "../src/ledger.js";
 import { readConfig } from "../src/config.js";
 import { PROTOCOL } from "../src/protocol.js";
@@ -43,7 +43,77 @@ it("启用管理端必须单独配置管理员凭据，不能把静态令牌并�
   expect(readConfig({ TENON_RELAY_DATABASE: "test.sqlite", TENON_RELAY_ADMIN_TOKEN: adminToken }).relay.service?.adminPort).toBe(8790);
 });
 
-it("管理端独立认证，普通接入、完整密钥和公开端口无法读取管理信息", async () => {
+const https = { "x-forwarded-proto": "https", "x-forwarded-for": "192.0.2.1" };
+const authenticated = { ...https, authorization: "Bearer " + adminToken };
+
+it("默认在 HTTPS /admin 提供页面，管理操作需要独立凭据", async () => {
+  const config = readConfig({ TENON_RELAY_DATABASE: ":memory:", TENON_RELAY_ADMIN_TOKEN: adminToken,
+    TENON_RELAY_ADMIN_PORT: "0", TENON_RELAY_TRUST_PROXY: "1" });
+  const { port } = await relay({ service: config.relay.service, trustProxy: config.relay.trustProxy });
+  const root = "http://127.0.0.1:" + port;
+  const url = root + "/admin";
+  expect((await fetch(url)).status).toBe(403);
+  const page = await fetch(url, { headers: https });
+  expect(page.url).toBe(url + "/");
+  expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  const html = await page.text();
+  for (const asset of ["./admin.css", "./admin.js"]) {
+    expect(html).toContain(asset);
+    const response = await fetch(new URL(asset, page.url), { headers: https });
+    expect(response.status).toBe(200);
+    if (asset.endsWith(".js")) expect(await response.text()).toContain('"./api/keys"');
+  }
+  const api = url + "/api/keys";
+  expect((await fetch(api, { headers: https })).status).toBe(401);
+  expect((await fetch(api, { headers: { ...authenticated, "x-forwarded-proto": "http" } })).status).toBe(403);
+  const result = await fetch(api, { method: "POST", headers: { ...authenticated, "content-type": "application/json" },
+    body: JSON.stringify({ name: "小组" }) });
+  expect(result.status).toBe(200);
+  const { token } = await result.json() as { token: string };
+  expect(token).toHaveLength(32);
+  expect((await fetch(api, { headers: { ...https, authorization: "Bearer " + token } })).status).toBe(401);
+  const report = await fetch(api, { headers: authenticated });
+  expect(await report.json()).toMatchObject({ keys: [{ name: "小组" }] });
+  expect((await fetch(root + "/api/keys", { headers: authenticated })).status).toBe(404);
+});
+
+it("按代理追加的客户端 IP 限制连续失败，成功或到期后恢复，不影响本机登录", async () => {
+  const { port, adminPort } = await relay({ service: options, trustProxy: true });
+  const api = "http://127.0.0.1:" + port + "/admin/api/keys";
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  onTestFinished(() => clock.mockRestore());
+  async function fail(times: number) {
+    for (let i = 0; i < times; i++) {
+      const headers = { ...https, "x-forwarded-for": "192.0.2." + i + ", 192.0.2.1", authorization: "Bearer wrong" };
+      expect((await fetch(api, { headers })).status).toBe(401);
+    }
+  }
+  await fail(4);
+  expect((await fetch(api, { headers: authenticated })).status).toBe(200);
+  await fail(5);
+  const locked = await fetch(api, { headers: authenticated });
+  expect(locked.status).toBe(429);
+  expect(locked.headers.get("retry-after")).toBe("60");
+  expect((await fetch(api, { headers: { ...authenticated, "x-forwarded-for": "192.0.2.2" } })).status).toBe(200);
+  expect((await fetch("http://127.0.0.1:" + adminPort + "/api/keys", { headers: authenticated })).status).toBe(200);
+  clock.mockReturnValue(Date.now() + 60_001);
+  expect((await fetch(api, { headers: authenticated })).status).toBe(200);
+});
+
+it("关闭公网管理时页面和接口都不可用，保留本机管理，未信任代理时忽略 HTTPS 请求头", async () => {
+  const env = { TENON_RELAY_DATABASE: ":memory:", TENON_RELAY_ADMIN_TOKEN: adminToken, TENON_RELAY_ADMIN_PORT: "0" };
+  expect(() => readConfig({ ...env, TENON_RELAY_PUBLIC_ADMIN: "no" })).toThrow(/PUBLIC_ADMIN/);
+  const service = readConfig({ ...env, TENON_RELAY_PUBLIC_ADMIN: "0" }).relay.service;
+  const { port, adminPort } = await relay({ service, trustProxy: true });
+  for (const path of ["/admin", "/admin/", "/admin/admin.js", "/admin/api/keys"]) {
+    expect((await fetch("http://127.0.0.1:" + port + path, { headers: authenticated })).status).toBe(404);
+  }
+  expect((await fetch("http://127.0.0.1:" + adminPort + "/")).status).toBe(200);
+  const direct = await relay({ service: options });
+  expect((await fetch("http://127.0.0.1:" + direct.port + "/admin/", { headers: authenticated })).status).toBe(403);
+});
+
+it("管理端独立认证，普通接入、完整密钥和公开端口根路径无法读取管理信息", async () => {
   const { base, port, api, host, logs } = await start();
   const key = await api("", { name: "小组" });
   expect(key.token).toHaveLength(32);

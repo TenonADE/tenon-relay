@@ -68,14 +68,15 @@ function logout() {
 }
 
 async function api(path, body) {
-  const response = await fetch("/api/keys" + path, {
+  const response = await fetch("./api/keys" + path, {
     method: body ? "POST" : "GET", cache: "no-store",
     headers: { Authorization: "Bearer " + auth, "Content-Type": "application/json" },
     body: body && JSON.stringify(body),
   });
-  if (response.status === 401) {
+  if (response.status === 401 || response.status === 429) {
     logout();
-    el("loginError").textContent = "管理员凭据无效，请重新输入。";
+    el("loginError").textContent = response.status === 429
+      ? "登录失败次数过多，请稍等一分钟再试。" : "管理员凭据无效，请重新输入。";
     throw new Error("登录失败");
   }
   const data = await response.json();
@@ -109,7 +110,7 @@ async function refresh() {
     el("stamp").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN") + " · 每 5 秒刷新";
     el("alert").textContent = "";
   } catch {
-    if (cursor === version) el(el("login").hidden ? "alert" : "loginError").textContent = "未能读取最新统计，请检查本机服务。";
+    if (cursor === version) el(el("login").hidden ? "alert" : "loginError").textContent = "未能读取最新统计，请检查中继服务。";
   }
 }
 
