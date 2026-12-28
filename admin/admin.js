@@ -41,7 +41,7 @@ function showKeys() {
     state.className = key.state;
     cell("").append(state);
     cell(key.online + " / " + key.computers, "在线 / 登记电脑");
-    cell(key.connections, "中转连接");
+    cell(key.connections, "中继连接");
     cell(bytes(key.speed) + "/s", "当前速率");
     cell(bytes(key.used), "本月用量").append(element("small", key.monthly ? "上限 " + bytes(key.monthly) : "不限"));
     cell(key.failures, "今日失败");
@@ -76,7 +76,7 @@ async function api(path, body) {
   if (response.status === 401 || response.status === 429) {
     logout();
     el("loginError").textContent = response.status === 429
-      ? "登录失败次数过多，请稍等一分钟再试。" : "管理员凭据无效，请重新输入。";
+      ? "登录失败次数过多，请稍等一分钟再试。" : "管理员令牌无效，请重新输入。";
     throw new Error("登录失败");
   }
   const data = await response.json();
@@ -93,15 +93,15 @@ async function refresh() {
     const sum = key => keys.reduce((n, row) => n + row[key], 0);
     const valid = keys.filter(key => key.state === "active").length;
     figures("figures", [
-      ["已签发密钥", keys.length, valid + " 把可完整中转"],
+      ["已签发密钥", keys.length, valid + " 把可用完整中继"],
       ["登记电脑", sum("computers"), sum("online") + " 台在线"],
-      ["完整中转连接", sum("connections"), bytes(sum("speed")) + "/s"],
-      ["本月完整中转", bytes(sum("used")), "累计 " + bytes(sum("total"))],
+      ["完整中继连接", sum("connections"), bytes(sum("speed")) + "/s"],
+      ["本月完整中继", bytes(sum("used")), "累计 " + bytes(sum("total"))],
     ]);
     figures("ordinary", [
-      ["在线电脑", ordinary.online, "未使用完整密钥"],
+      ["在线电脑", ordinary.online, "未填写中继密钥"],
       ["当前连接", ordinary.connections, bytes(ordinary.speed) + "/s"],
-      ["本月普通中转", bytes(ordinary.used), ordinary.monthly ? "上限 " + bytes(ordinary.monthly) : "不限"],
+      ["本月基础中继", bytes(ordinary.used), ordinary.monthly ? "上限 " + bytes(ordinary.monthly) : "不限"],
       ["今日建连失败", ordinary.failures, "累计流量 " + bytes(ordinary.total)],
     ]);
     showKeys();
@@ -178,7 +178,7 @@ el("editor").onsubmit = event => { event.preventDefault(); save(selected ? "poli
 el("edit").oncancel = event => { if (changePending) event.preventDefault(); };
 el("cancel").onclick = () => el("edit").close();
 el("toggle").onclick = () => {
-  if (!selected.enabled || confirm("该密钥下的完整中转将停止。确认停用？")) save(selected.enabled ? "disable" : "enable");
+  if (!selected.enabled || confirm("该密钥下的完整中继将停止。确认停用？")) save(selected.enabled ? "disable" : "enable");
 };
 el("rotate").onclick = () => {
   if (confirm("旧密钥会立即失效，已用流量保留。确认换发？")) save("rotate");

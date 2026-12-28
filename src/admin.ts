@@ -39,7 +39,7 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
     }
     if (!timingSafeEqual(expected, Buffer.from(digest(req.headers.authorization ?? "")))) {
       if (ip) failures.set(ip, { count: count + 1, until: now + 60_000 });
-      return reply(401, { error: "管理员凭据无效" });
+      return reply(401, { error: "管理员令牌无效" });
     }
     if (ip) failures.delete(ip);
     try {
