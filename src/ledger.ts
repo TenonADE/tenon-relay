@@ -13,11 +13,14 @@ type Entry = {
 
 export class InputError extends Error {}
 
-function policy(value: unknown) {
+function policy(value: unknown, message: string) {
   if (value === null || value === undefined) return null;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new InputError("请输入正整数或留空");
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new InputError(message);
   return value;
 }
+
+const monthlyLimit = (value: unknown) => policy(value, "流量上限要大于 0，留空表示不限制");
+const expiry = (value: unknown) => policy(value, "有效期不正确，请重新选择，留空表示长期有效");
 
 /** 单进程使用同一连接串行扣量。0 号只统计普通数据，不登记匿名主机明细。 */
 export class Ledger {
@@ -77,7 +80,7 @@ export class Ledger {
     if (typeof name !== "string" || !name.trim() || name.length > 64 || [...name].some(c => c.charCodeAt(0) < 32)) throw new InputError("请填写 1 到 64 个字符的名称");
     const token = randomBytes(24).toString("base64url");
     const result = this.#db.prepare("INSERT INTO access_keys(name,digest,created,monthly,expires) VALUES(?,?,?,?,?)")
-      .run(name.trim(), digest(token), this.now(), policy(monthly), policy(expires));
+      .run(name.trim(), digest(token), this.now(), monthlyLimit(monthly), expiry(expires));
     return { id: Number(result.lastInsertRowid), token };
   }
 
@@ -92,7 +95,7 @@ export class Ledger {
     if (op === "enable" || op === "disable") {
       this.#db.prepare("UPDATE access_keys SET enabled=? WHERE id=?").run(Number(op === "enable"), id);
     } else if (op === "policy" && "monthly" in body && "expires" in body) {
-      this.#db.prepare("UPDATE access_keys SET monthly=?, expires=? WHERE id=?").run(policy(body.monthly), policy(body.expires), id);
+      this.#db.prepare("UPDATE access_keys SET monthly=?, expires=? WHERE id=?").run(monthlyLimit(body.monthly), expiry(body.expires), id);
     } else throw new InputError("不支持的操作");
     return { id };
   }
