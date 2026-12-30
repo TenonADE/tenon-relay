@@ -40,6 +40,9 @@ td button{color:var(--accent);background:var(--blue);min-height:34px;padding:5px
 dialog{padding:25px;width:min(420px,93vw)}dialog h2{margin:0}dialog::backdrop{background:#0006}
 details{margin-top:18px}summary{cursor:pointer;color:var(--accent);font-size:var(--ui)}.controls{justify-content:flex-end;margin-top:20px}
 #manage{justify-content:flex-start;border-bottom:1px solid var(--field);padding-bottom:18px}#token{font-family:ui-monospace,monospace;margin-top:18px}
+.issuance{margin-top:16px;padding:18px 22px}.issuance h2,.issuance .title{margin:0}
+.issuance .bar{margin:12px 0 0;flex-wrap:wrap;gap:10px}.issuance p{margin:8px 0;color:var(--dim)}
+#auto{flex-shrink:0}#auto[aria-checked=true]{background:var(--accent);color:var(--surface)}
 @media(max-width:930px){
   header{padding:15px 0 24px}button,input,td button{min-height:44px}h1{font-size:var(--title)}
   .figures{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 8px;padding:16px}.figures b{font-size:var(--title)}

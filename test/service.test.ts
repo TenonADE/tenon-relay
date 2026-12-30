@@ -12,6 +12,12 @@ const adminToken = randomBytes(32).toString("hex");
 const options = { database: ":memory:", adminToken, adminPort: 0, ordinaryMonthly: null, ordinaryRate: 1024 * 1024 };
 const header = { "x-tenon-relay-service": "1" };
 
+function enroll(port: number, target: ReturnType<typeof route>, claim = "") {
+  return fetch("http://127.0.0.1:" + port + "/enroll", {
+    method: "POST", headers: { authorization: `Tenon-Relay claim="${claim}", secret="${target.secret}"` },
+  });
+}
+
 async function start(overrides = {}) {
   const server = await relay({ service: { ...options, ...overrides }, accessToken: "" });
   const base = "http://127.0.0.1:" + server.adminPort;
@@ -31,6 +37,98 @@ async function start(overrides = {}) {
   }
   return { ...server, base, api, host };
 }
+
+it("默认不发新密钥，已签发资格跨重启保留，停发和单独停用互不影响", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tenon-grants-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const database = join(dir, "relay.db");
+  const a = await start({ database });
+  const home = route();
+  expect((await enroll(a.port, home)).status).toBe(403);
+  expect((await a.api()).autoIssue.enabled).toBe(false);
+  await a.api("/auto-issue", { enabled: true, monthly: 4096 });
+  const first = await enroll(a.port, home);
+  expect(first.headers.get("cache-control")).toBe("no-store");
+  const key = await first.text();
+  expect(key).toMatch(/^[\w-]{32}$/);
+  await a.close();
+  const b = await start({ database });
+  expect(await (await enroll(b.port, home)).text()).toBe(key);
+  expect((await b.host(key, home)).status).toMatchObject({ tier: "full", remainingBytes: 4096 });
+  expect((await enroll(b.port, home)).status).toBe(403);
+  await b.api("/auto-issue", { enabled: false, monthly: null });
+  expect((await enroll(b.port, route())).status).toBe(403);
+  const other = route();
+  expect((await b.host(key, other)).status.tier).toBe("full");
+  const view = await b.api();
+  expect(view.keys).toHaveLength(1);
+  expect(view.keys[0]).toMatchObject({ automatic: true, computers: 2, expires: null });
+  await b.api("/" + view.keys[0].id + "/disable", {});
+  await b.api("/auto-issue", { enabled: true });
+  expect((await enroll(b.port, other)).status).toBe(403);
+  expect((await enroll(b.port, home)).status).toBe(403);
+  expect((await b.host(key)).status.keyStatus).toBe("disabled");
+  for (const value of [home.secret, key]) {
+    expect(JSON.stringify(view) + a.logs.join("") + b.logs.join("")).not.toContain(value);
+    expect(readFileSync(database).includes(value)).toBe(false);
+  }
+});
+
+it("部署凭据只允许本机管理员签发，单一领取方，禁用公开自动签发也能领取", async () => {
+  const { api, port, host, base } = await start();
+  const { code } = await api("/invite", { bootstrap: true });
+  const repeat = await fetch(base + "/api/keys/invite", { method: "POST", headers: { ...authenticated, "content-type": "application/json" }, body: '{"bootstrap":true}' });
+  expect(repeat.status).toBe(409);
+  const target = route();
+  const [first, second] = await Promise.all([enroll(port, target, code), enroll(port, route(), code)]);
+  expect([first.status, second.status].sort()).toEqual([200, 403]);
+  const token = await (first.ok ? first : second).text();
+  expect(token).not.toBe(code);
+  expect((await host(token, target)).status.tier).toBe("full");
+  expect((await enroll(port, target, code)).status).toBe(403);
+  expect((await enroll(port, route())).status).toBe(403);
+  const next = await api("/invite", {});
+  expect((await enroll(port, route(), next.code)).status).toBe(200);
+  const web = await relay({ service: options, trustProxy: true });
+  expect((await fetch("http://127.0.0.1:" + web.port + "/admin/api/keys/invite", {
+    method: "POST", headers: { ...authenticated, "content-type": "application/json" }, body: "{}",
+  })).status).toBe(404);
+  expect((await enroll(web.port, route())).status).toBe(403);
+});
+
+it("自动签发按来源限频，领取凭据会过期", async () => {
+  const { port } = await start();
+  for (let i = 0; i < 10; i++) expect((await enroll(port, route())).status).toBe(403);
+  expect((await enroll(port, route())).status).toBe(429);
+  let now = Date.now();
+  const ledger = new Ledger(":memory:", null, () => now);
+  const invite = ledger.invite(false)!;
+  expect(ledger.invite(true)).toBeUndefined();
+  now = invite.expires;
+  expect(ledger.enroll(route().secret, invite.code)).toBeUndefined();
+  ledger.close();
+});
+
+it("自动密钥的站点预算和单密钥额度分别生效，手动密钥和基础流量不受影响", () => {
+  let now = Date.UTC(2026, 0, 10);
+  const db = new Ledger(":memory:", null, () => now, 10);
+  db.setPolicy(true, 7);
+  const a = db.status(digest(db.enroll(route().secret, "")!));
+  const bHash = digest(db.enroll(route().secret, "")!);
+  const b = db.status(bHash);
+  const manual = db.issue("专用");
+  expect(db.charge(a.key, a.cap, 6)).toBe("sent");
+  expect(db.charge(a.key, a.cap, 2)).toBe("blocked");
+  expect(db.status(bHash).message.remainingBytes).toBe(4);
+  expect(db.charge(b.key, b.cap, 4)).toBe("last");
+  expect(db.status(bHash).message).toMatchObject({ tier: "ordinary", keyStatus: "exhausted" });
+  expect(db.charge(manual.id, null, 22)).toBe("sent");
+  expect(db.charge(0, null, 22)).toBe("sent");
+  expect(db.report().autoIssue.used).toBe(10);
+  now = Date.UTC(2026, 1, 1);
+  expect(db.status(bHash).message).toMatchObject({ tier: "full", remainingBytes: 7 });
+  db.close();
+});
 
 it("独立镜像的控制消息与协议生成物一致", () => {
   const generated = new URL("../../protocol/ts/src/generated/relay.ts", import.meta.url);

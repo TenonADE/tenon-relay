@@ -25,6 +25,11 @@
     <div class="title"><div><h1>中继用量</h1><p id="stamp"></p></div><button class="primary" id="add">＋ 签发密钥</button></div>
     <p role="alert" class="error" id="alert"></p>
     <section class="surface figures" aria-label="完整中继概况" id="figures"></section>
+    <section class="surface issuance">
+      <div class="title"><h2>自动签发完整中继密钥</h2><button id="auto" role="switch" aria-checked="false">已关闭</button></div>
+      <p>开启后，任何接入此中继的新电脑都可以自动领取一把长期密钥。关闭后，已领的密钥继续有效。</p>
+      <div class="bar"><small id="autoUsage"></small><button id="autoLimit">设置新密钥月额度</button></div>
+    </section>
     <div class="bar"><h2>中继密钥</h2><input type="search" placeholder="搜索名称或编号" aria-label="搜索密钥" id="query"></div>
     <section class="surface table">
       <table aria-label="密钥明细">

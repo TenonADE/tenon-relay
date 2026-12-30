@@ -30,6 +30,7 @@ export function readConfig(env: NodeJS.ProcessEnv): { relay: RelayOptions; stun?
     accessToken,
     ...(database && { service: { database, adminToken, publicAdmin: publicAdmin === "1", adminPort: integer("TENON_RELAY_ADMIN_PORT", 8790, 0, 65535),
       ordinaryMonthly: env.TENON_RELAY_PUBLIC_MONTHLY_BYTES ? integer("TENON_RELAY_PUBLIC_MONTHLY_BYTES", 0, 1, Number.MAX_SAFE_INTEGER) : null,
+      autoMonthly: env.TENON_RELAY_AUTO_MONTHLY_BYTES ? integer("TENON_RELAY_AUTO_MONTHLY_BYTES", 0, 1, Number.MAX_SAFE_INTEGER) : null,
       ordinaryRate: integer("TENON_RELAY_PUBLIC_BYTES_PER_SECOND", 262144, 1024, 1_073_741_824),
     } }),
     ...(mode === "1" && { assistOnly: true }),

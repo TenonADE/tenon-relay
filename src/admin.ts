@@ -45,7 +45,9 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
     try {
       if (path === "/api/keys" && req.method === "GET") return reply(200, report());
       const action = /^\/api\/keys\/(\d+)\/(enable|disable|rotate|policy)$/.exec(path);
-      if (req.method !== "POST" || (path !== "/api/keys" && !action)) return reply(404, { error: "无此操作" });
+      const policy = path === "/api/keys/auto-issue";
+      const localInvite = !ip && path === "/api/keys/invite";
+      if (req.method !== "POST" || (path !== "/api/keys" && !action && !policy && !localInvite)) return reply(404, { error: "无此操作" });
       if (req.headers["content-type"] !== "application/json") return reply(415, { error: "仅接受 JSON" });
       let raw = "";
       req.setEncoding("utf8");
@@ -55,6 +57,11 @@ export async function startAdmin(port: number, token: string, ledger: Ledger,
       }
       const body = JSON.parse(raw);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new InputError("请求格式不正确");
+      if (policy) return reply(200, ledger.setPolicy(body.enabled, body.monthly));
+      if (localInvite) {
+        const credential = ledger.invite(body.bootstrap === true);
+        return credential ? reply(200, credential) : reply(409, { error: "已经完成初始化，请使用 tenon-relay invite" });
+      }
       const result = action ? ledger.change(Number(action[1]), action[2]!, body) : ledger.issue(body.name, body.monthly, body.expires);
       changed();
       reply(200, result);
