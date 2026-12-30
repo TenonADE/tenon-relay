@@ -144,6 +144,25 @@ it("启用管理端必须单独配置管理员凭据，不能把静态令牌并�
 const https = { "x-forwarded-proto": "https", "x-forwarded-for": "192.0.2.1" };
 const authenticated = { ...https, authorization: "Bearer " + adminToken };
 
+it("只将可信 HTTPS 代理的首页访问引导到本实例管理后台，不转发查询参数", async () => {
+  const { port } = await relay({ service: options, trustProxy: true });
+  const origin = "http://127.0.0.1:" + port;
+  for (const method of ["GET", "HEAD"]) {
+    const response = await fetch(origin + "/?from=install", { method, headers: https, redirect: "manual" });
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("/admin/");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  }
+  const login = await fetch(origin, { headers: https });
+  expect(login.url).toBe(origin + "/admin/");
+  expect(await login.text()).toContain("管理员令牌");
+  expect((await fetch(origin, { method: "POST", headers: https, redirect: "manual" })).status).toBe(404);
+  expect((await fetch(origin, { redirect: "manual" })).headers.has("location")).toBe(false);
+  const direct = await relay({ service: options, trustProxy: false });
+  expect((await fetch("http://127.0.0.1:" + direct.port, { headers: https, redirect: "manual" })).headers.has("location")).toBe(false);
+  expect(await (await fetch(origin + "/healthz", { headers: https })).text()).toBe("ok\n");
+});
+
 it("默认在 HTTPS /admin 提供页面，管理操作需要独立凭据", async () => {
   const config = readConfig({ TENON_RELAY_DATABASE: ":memory:", TENON_RELAY_ADMIN_TOKEN: adminToken,
     TENON_RELAY_ADMIN_PORT: "0", TENON_RELAY_TRUST_PROXY: "1" });
@@ -203,8 +222,8 @@ it("关闭公网管理时页面和接口都不可用，保留本机管理，未�
   expect(() => readConfig({ ...env, TENON_RELAY_PUBLIC_ADMIN: "no" })).toThrow(/PUBLIC_ADMIN/);
   const service = readConfig({ ...env, TENON_RELAY_PUBLIC_ADMIN: "0" }).relay.service;
   const { port, adminPort } = await relay({ service, trustProxy: true });
-  for (const path of ["/admin", "/admin/", "/admin/admin.js", "/admin/api/keys"]) {
-    expect((await fetch("http://127.0.0.1:" + port + path, { headers: authenticated })).status).toBe(404);
+  for (const path of ["/", "/admin", "/admin/", "/admin/admin.js", "/admin/api/keys"]) {
+    expect((await fetch("http://127.0.0.1:" + port + path, { headers: authenticated, redirect: "manual" })).status).toBe(404);
   }
   expect((await fetch("http://127.0.0.1:" + adminPort + "/")).status).toBe(200);
   const direct = await relay({ service: options });

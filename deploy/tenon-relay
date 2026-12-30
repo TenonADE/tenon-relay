@@ -1,8 +1,50 @@
 #!/bin/sh
+set +x
 set -eu
-if [ "$#" != 1 ] || [ "$1" != invite ]; then echo '用法：tenon-relay invite' >&2; exit 1; fi
-if [ ! -t 1 ]; then echo '请在私有终端运行，凭据不能重定向。' >&2; exit 1; fi
+
+fail() { echo "$1" >&2; exit 1; }
+usage() { fail '用法：tenon-relay admin | tenon-relay invite'; }
+private_terminal() { [ -t 1 ] || fail '请在服务器的私有终端运行，凭据不能重定向。'; }
+
+# 只读一行部署用的简单值。允许 Compose 引号和注释，不执行文件内容。
+setting() {
+  awk -v key="TENON_RELAY_$1" '
+    $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*=" {
+      sub(/^[^=]*=[[:space:]]*/, "")
+      sub(/[[:space:]]*#.*/, "")
+      sub(/[[:space:]]+$/, "")
+      if (/^".*"$/ || /^\047.*\047$/) $0 = substr($0, 2, length($0)-2)
+      value = $0
+    }
+    END { if (value == "") exit 1; print value }
+  ' relay.env
+}
+
 cd "$(dirname "$(readlink -f "$0")")/.."
-unset TENON_RELAY_DOMAIN
-exec docker compose -p tenon-relay --env-file relay.env -f deploy/compose.yaml -f deploy/compose.https.yaml \
-  exec -T relay node dist/invite.js
+case "${1:-}" in
+  admin)
+    if [ "$#" = 1 ]; then private_terminal
+    elif [ "$#" != 2 ] || [ "$2" != --url-only ]; then usage; fi
+    [ -f relay.env ] && [ ! -L relay.env ] && [ "$(stat -c '%a:%u' relay.env)" = "600:$(id -u)" ] ||
+      fail "请使用部署用户运行，并确认 relay.env 权限为 0600。"
+    if [ "$(setting PUBLIC_ADMIN)" = 0 ] || [ "$(setting TRUST_PROXY)" != 1 ]; then
+      port=$(setting ADMIN_PORT || echo 8790)
+      printf '管理后台    http://127.0.0.1:%s/（仅服务器本机）\n' "$port"
+    else
+      printf '管理后台    https://%s/admin/  （也可在浏览器直接打开中继域名）\n' "$(cat .tenon-relay)"
+    fi
+    [ "$#" = 1 ] || exit 0
+    # 直接从私有文件输出到终端，不把密钥放在进程参数里。
+    printf '管理员密钥  '
+    setting ADMIN_TOKEN || fail "未找到管理员密钥，请检查 relay.env。"
+    echo "登录时将管理员密钥填入“管理员令牌”。请妥善保管，切勿发给他人。"
+    ;;
+  invite)
+    [ "$#" = 1 ] || usage
+    private_terminal
+    unset TENON_RELAY_DOMAIN
+    exec docker compose -p tenon-relay --env-file relay.env -f deploy/compose.yaml -f deploy/compose.https.yaml \
+      exec -T relay node dist/invite.js
+    ;;
+  *) usage ;;
+esac
