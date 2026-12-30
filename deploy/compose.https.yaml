@@ -1,0 +1,17 @@
+# 与 compose.yaml 一起使用。Caddy 只需要域名，不能读取管理员令牌。
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TENON_RELAY_DOMAIN: ${TENON_RELAY_DOMAIN:?请设置 TENON_RELAY_DOMAIN}
+    volumes:
+      - ./Caddyfile.auto:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - relay
+volumes:
+  caddy-data:
+  caddy-config:

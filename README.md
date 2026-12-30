@@ -186,6 +186,20 @@ git pull && docker compose -f deploy/compose.yaml up -d --build
 2. 重建容器或重启进程。旧令牌立即失效，已有连接全部断开。
 3. 在每台电脑的 Tenon 里填入新令牌。手机不用改，它不使用访问令牌。
 
+## 一行部署
+
+为全新的 Linux 服务器准备一个直接解析到本机的公网域名、Docker Compose v2、curl、openssl 和 tar。放行 TCP 80、443 及 UDP 3478。已有中继、反向代理或端口被占用时，按上文手动部署，保留原来的数据库卷。
+
+```sh
+curl -q -fsSL --proto '=https' https://raw.githubusercontent.com/TenonADE/tenon-relay/main/deploy/install.sh | sh -s -- relay.example.com
+```
+
+将示例域名替换为自己的域名。本地检出也可执行 `sh deploy/install.sh relay.example.com`。脚本使用当前用户的 `~/.local/share/tenon-relay`，可用 `TENON_RELAY_DIR` 指定全新的绝对路径。首次安装生成权限为 0600 的 `relay.env`，用独立持久卷保留 SQLite 和 Caddy 证书。中继与管理端口只绑定回环地址，Caddy 自动申请证书。重跑沿用这个目录里的源码和配置。域名、目录或权限不匹配时停止。
+
+HTTPS 检查通过后，私有终端首次显示一份包含域名的接入凭据。在被连接电脑的中继设置里粘贴整行，10 分钟内可领取一次。也可以使用 `tenon relay enable --stdin` 从标准输入读取。管理员令牌只在服务器上保管。自动签发默认关闭，首次接入无需开放它。
+
+凭据过期、增加电脑或安装时输出被重定向，在服务器的私有终端执行 `tenon-relay invite`。命令入口默认在 `~/.local/bin/tenon-relay`，不会覆盖已有文件。若不在 PATH 中，使用安装器打印的完整路径。既有 Docker 部署也可在 `relay.env` 另设 `TENON_RELAY_DOMAIN=relay.example.com`、更新服务后在服务器私有终端运行 `docker exec tenon-relay node dist/invite.js`。管理端口始终须保留在本机。
+
 ## 开发
 
 将 `tenon-protocol` 检出到同级的 `protocol/` 并先构建，测试用它的 Noise 实现。
