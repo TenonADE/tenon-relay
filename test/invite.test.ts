@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { invite } from "../src/invite.js";
 
-it("安装时容器用户能读管理页面，管理凭据仅部署者可读，重复运行保留配置", () => {
+function installer() {
   const home = mkdtempSync(join(tmpdir(), "tenon-relay-install-"));
   onTestFinished(() => rmSync(home, { recursive: true, force: true }));
   const bin = join(home, "bin"), dir = join(home, "relay");
@@ -17,19 +17,44 @@ it("安装时容器用户能读管理页面，管理凭据仅部署者可读，�
   const stub = (name: string, script: string) =>
     writeFileSync(join(bin, name), "#!/bin/sh\n" + script, { mode: 0o700 });
   stub("uname", "echo Linux");
-  stub("docker", 'case "$*" in *inspect*) exit 1;; *"exec -T"*) exit 2;; esac');
+  stub("docker", `case "$*" in
+    *inspect*) exit 1 ;;
+    *"exec -T relay node dist/invite.js --bootstrap") [ ! -f "$HOME/no-invite" ] || exit 1; echo "initial-claim" ;;
+    *"exec -T relay node dist/invite.js") echo "manual-claim" ;;
+  esac`);
   stub("curl", "echo ok");
   if (process.platform === "darwin") {
     stub("mv", 'shift; exec /bin/mv "$@"');
     stub("stat", 'exec /usr/bin/stat -f "%Lp:%u" "$3"');
   }
-  const install = () => spawnSync("/bin/sh", ["deploy/install.sh", "relay.example.com"], {
-    env: { HOME: home, TENON_RELAY_DIR: dir, PATH: bin + ":/usr/bin:/bin" }, encoding: "utf8",
-  });
+  const env = { HOME: home, SHELL: "/bin/sh", TENON_RELAY_DIR: dir, PATH: bin + ":" + home + "/.local/bin:/usr/bin:/bin" };
+  const run = (command: string, terminal = false) => {
+    // 用系统 script 提供伪终端。所有命令、Docker 和配置都在临时目录中。
+    const args = process.platform === "darwin"
+      ? ["-q", "/dev/null", "/bin/sh", "-c", command] : ["-qec", command, "/dev/null"];
+    return spawnSync(terminal ? "script" : "/bin/sh", terminal ? args : ["-c", command], {
+      env, timeout: 10_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    });
+  };
+  const install = (terminal = false) => run("sh deploy/install.sh relay.example.com", terminal);
+  const config = join(dir, "relay.env");
+  const token = () => readFileSync(config, "utf8").match(/^TENON_RELAY_ADMIN_TOKEN=(.+)$/m)![1]!;
+  return { home, dir, config, token, install, run };
+}
+
+it("安装时容器用户能读管理页面，管理凭据仅部署者可读，重复运行保留配置", () => {
+  const { dir, config, token, install, run } = installer();
   const first = install();
   expect(first.status).toBe(0);
   expect(first.stdout).toContain("跳过初始凭据");
-  const config = join(dir, "relay.env");
+  expect(first.stdout).toContain("https://relay.example.com/admin/");
+  expect(first.stdout).toContain("tenon-relay admin");
+  expect(first.stdout).toContain("tenon-relay invite");
+  expect(first.stdout).not.toContain("initial-claim");
+  expect((first.stdout + first.stderr).includes(token())).toBe(false);
+  const redirected = run("tenon-relay admin");
+  expect(redirected.status).toBe(1);
+  expect((redirected.stdout + redirected.stderr).includes(token())).toBe(false);
   const before = readFileSync(config, "utf8");
   expect(before).toMatch(/^TENON_RELAY_ADMIN_TOKEN=[a-f0-9]{64}$/m);
   expect(statSync(config).mode & 0o777).toBe(0o600);
@@ -37,8 +62,55 @@ it("安装时容器用户能读管理页面，管理凭据仅部署者可读，�
   for (const file of ["package.json", "admin/index.html", "admin/admin.js", "admin/admin.css"]) {
     expect(statSync(join(dir, file)).mode & 0o004).toBe(0o004);
   }
-  expect(install().status).toBe(0);
+  const again = install(true);
+  expect(again.status).toBe(0);
+  expect(again.stdout.includes(token())).toBe(false);
   expect(readFileSync(config, "utf8")).toEqual(before);
+});
+
+it("首次签发失败时保留管理方式，提示用 invite 重新生成", () => {
+  const { home, install, run } = installer();
+  writeFileSync(join(home, "no-invite"), "");
+  const first = install(true);
+  expect(first.status).toBe(1);
+  expect(first.stdout).toContain("首次接入凭据未生成");
+  expect(first.stdout).toContain("tenon-relay admin");
+  expect(first.stdout).toContain("tenon-relay invite");
+  expect(run("tenon-relay invite", true).stdout).toContain("manual-claim");
+});
+
+it("首次安装在终端分开显示管理员密钥与接入凭据，重跑不重复，admin 可私下查看", () => {
+  const { config, token, install, run } = installer();
+  const first = install(true);
+  expect(first.status).toBe(0);
+  const key = token();
+  expect(first.stdout).toContain("Tenon 中继部署成功");
+  expect(first.stdout).toContain("wss://relay.example.com");
+  expect(first.stdout).toContain("https://relay.example.com/admin/");
+  expect(first.stdout.split(key)).toHaveLength(2);
+  expect(first.stdout.indexOf("initial-claim")).toBeGreaterThan(first.stdout.indexOf(key));
+  const again = install(true);
+  expect(again.status).toBe(0);
+  expect(again.stdout.includes(key)).toBe(false);
+  expect(again.stdout).not.toContain("initial-claim");
+  const admin = run("tenon-relay admin", true);
+  expect(admin.status).toBe(0);
+  expect(admin.stdout.includes(key)).toBe(true);
+  expect(admin.stdout).toContain("https://relay.example.com/admin/");
+  expect(admin.stdout).not.toContain("claim");
+  const invite = run("tenon-relay invite", true);
+  expect(invite.stdout).toContain("manual-claim");
+  expect(invite.stdout.includes(key)).toBe(false);
+  writeFileSync(config, readFileSync(config, "utf8").replace("PUBLIC_ADMIN=1", "PUBLIC_ADMIN=0").replace("ADMIN_PORT=8790", "ADMIN_PORT=9876"));
+  const local = run("tenon-relay admin", true);
+  expect(local.stdout).toContain("http://127.0.0.1:9876/");
+  expect(local.stdout).not.toContain("https://relay.example.com");
+  expect(local.stdout.includes(key)).toBe(true);
+  chmodSync(config, 0o644);
+  const insecure = run("tenon-relay admin", true);
+  expect(insecure.status).toBe(1);
+  expect(insecure.stdout).toContain("0600");
+  expect(insecure.stdout.includes(key)).toBe(false);
 });
 
 it("部署邀请只向本机管理端认证，重复初始化不重复发码，接入凭据不含管理员令牌", async () => {

@@ -107,9 +107,10 @@ export async function startRelay(options: RelayOptions) {
   }
 
   const server = createServer({ keepAlive: true, keepAliveInitialDelay: 30_000 }, (req, res) => {
+    const https = options.trustProxy && req.headers["x-forwarded-proto"] === "https";
     const path = req.url?.split("?", 1)[0] ?? "";
     if (service?.publicAdmin && (path === "/admin" || path.startsWith("/admin/"))) {
-      if (!options.trustProxy || req.headers["x-forwarded-proto"] !== "https") {
+      if (!https) {
         res.writeHead(403).end("HTTPS required");
         return;
       }
@@ -118,6 +119,11 @@ export async function startRelay(options: RelayOptions) {
         return;
       }
       return service.publicAdmin(req, res, path.slice("/admin".length), clientIp(req));
+    }
+    // 使用站内地址，不带上查询参数。关闭公网后台后，浏览器不应沿用缓存的跳转。
+    if (path === "/" && service?.publicAdmin && https && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(302, { Location: "/admin/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" }).end();
+      return;
     }
     const healthy = req.url === "/healthz";
     res.writeHead(healthy ? 200 : 404).end(healthy ? "ok\n" : "");

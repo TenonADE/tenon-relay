@@ -22,7 +22,7 @@
 
 ### 登录管理后台
 
-按下方示例部署后，打开 `https://relay.example.com/admin`，输入独立管理员凭据。官方入口是 `https://relay.tenon.fans/admin`。页面和管理接口都在 `/admin/` 下。完整中继密钥不能登录。退出或刷新后需要重新输入，浏览器不持久化凭据。
+按下方示例部署后，在浏览器打开中继域名，例如 `https://relay.example.com`，会自动进入同域的 `/admin/` 登录页。把管理员密钥填入“管理员令牌”。一行部署的用户可以在服务器私有终端运行 `tenon-relay admin` 查看地址和密钥。官方入口是 `https://relay.tenon.fans/admin`。页面和管理接口都在 `/admin/` 下。完整中继密钥不能登录。退出或刷新后需要重新输入，浏览器不持久化凭据。
 
 管理模式升级后默认开放此入口。如需仅限本机，在升级前设置 `TENON_RELAY_PUBLIC_ADMIN=0` 并重建容器。本机入口始终监听回环地址，不要单独反代此端口。需要远程访问本机入口时，运行 `ssh -N -L 8790:127.0.0.1:8790 user@relay.example.com`，打开 `http://127.0.0.1:8790/`。
 
@@ -141,7 +141,7 @@ STUN 不认证，任何人都能查询自己的地址。响应最多比请求多
 | `TENON_RELAY_DATABASE` | 未开启 | 管理模式的数据库文件。Docker 示例为 /app/data/relay.sqlite，使用持久卷 |
 | `TENON_RELAY_ADMIN_TOKEN` | 无 | 开启管理模式时必需，至少 32 字符，与中继密钥分开 |
 | `TENON_RELAY_ADMIN_PORT` | 8790 | 额外的本机管理端口，仅监听 127.0.0.1 |
-| `TENON_RELAY_PUBLIC_ADMIN` | `1` | 管理模式下通过 HTTPS 提供 /admin，设为 0 关闭公网入口 |
+| `TENON_RELAY_PUBLIC_ADMIN` | `1` | 管理模式下通过 HTTPS 提供 /admin，设为 0 同时关闭公网入口和首页跳转 |
 | `TENON_RELAY_PUBLIC_MONTHLY_BYTES` | 不限 | 普通通道全站每月出站字节上限。示例配置为 100 GiB，按预算调整 |
 | `TENON_RELAY_PUBLIC_BYTES_PER_SECOND` | 262144 | 基础中继每个路由的持续速率。允许突发一帧或两秒流量，随后暂停读取直到额度恢复 |
 | `TENON_RELAY_ACCESS_TOKEN` | 兼容旧部署 | 原单密钥模式，不与管理模式共用。原有配置和 32 字符以上令牌继续有效 |
@@ -189,7 +189,10 @@ curl -q -fsSL --proto '=https' https://raw.githubusercontent.com/TenonADE/tenon-
 
 将示例域名替换为自己的域名。本地检出也可执行 `sh deploy/install.sh relay.example.com`。脚本使用当前用户的 `~/.local/share/tenon-relay`，可用 `TENON_RELAY_DIR` 指定全新的绝对路径。首次安装生成权限为 0600 的 `relay.env`，用独立持久卷保留 SQLite 和 Caddy 证书。中继与管理端口只绑定回环地址，Caddy 自动申请证书。重跑沿用这个目录里的源码和配置。域名、目录或权限不匹配时停止。
 
-HTTPS 检查通过后，私有终端首次显示一份包含域名的接入凭据。在被连接电脑的中继设置里粘贴整行，10 分钟内可领取一次。也可以使用 `tenon relay enable --stdin` 从标准输入读取。管理员令牌只在服务器上保管。自动签发默认关闭，首次接入无需开放它。
+第一次通过 HTTPS 健康检查后，安装器会在交互终端分开显示管理信息和电脑接入凭据。不要把整个安装结果发给别人。重新执行安装脚本或将输出重定向到文件、管道时，安装器只显示地址和命令，不输出密钥或接入凭据。
+
+- **管理中继** 在服务器上用部署用户执行 `tenon-relay admin`，查看后台地址和管理员密钥。命令只读本机权限为 0600 的配置文件，不签发新密钥。关闭公网管理时显示本机地址，可通过上文的 SSH 隧道访问。
+- **连接电脑** 把 `tenon-relay:claim:` 开头的那一行粘贴到被连接电脑的中继设置，或用 `tenon relay enable --stdin` 输入。10 分钟内可领取一次，不能用于登录后台。自动签发默认关闭，首次接入无需开放它。
 
 凭据过期、增加电脑或安装时输出被重定向，在服务器的私有终端执行 `tenon-relay invite`。命令入口默认在 `~/.local/bin/tenon-relay`，不会覆盖已有文件。若不在 PATH 中，使用安装器打印的完整路径。既有 Docker 部署也可在 `relay.env` 另设 `TENON_RELAY_DOMAIN=relay.example.com`、更新服务后在服务器私有终端运行 `docker exec tenon-relay node dist/invite.js`。管理端口始终须保留在本机。
 

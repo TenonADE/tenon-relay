@@ -45,7 +45,7 @@ install_relay() {
     # Docker COPY 的文件归 root，运行服务的 node 用户仍须能读这些非私密文件。
     chmod -R a+rX "$src/admin"
     chmod 644 "$src/package.json" "$src/LICENSE" "$src/NOTICE" "$src/deploy/Caddyfile.auto"
-    # 只在全新安装时生成。密钥不出现在外部命令的参数、终端和构建上下文中。
+    # 只在全新安装时生成。密钥不出现在外部命令的参数和构建上下文中。
     set +x
     admin=$(openssl rand -hex 32)
     [ "${#admin}" = 64 ] || fail "无法生成管理凭据。"
@@ -69,22 +69,44 @@ install_relay() {
   unset TENON_RELAY_DOMAIN
   compose config -q
   echo "正在启动中继和 HTTPS，需开放 TCP 80、443 和 UDP 3478。"
-  if [ -f .ready ]; then compose up -d; else compose up -d --build; fi
+  first=0
+  if [ -f .ready ]; then
+    compose up -d
+  else
+    first=1
+    compose up -d --build
+  fi
   tries=0
   until [ "$(curl -q -fsS --max-time 5 --proto '=https' "https://$domain/healthz" 2>/dev/null || :)" = ok ]; do
     tries=$((tries+1))
     [ "$tries" -lt 30 ] || fail "HTTPS 检查未通过。请检查 DNS、端口、证书和容器日志后重试，配置和数据已保留。"
     sleep 3
   done
-  : > .ready
-  echo "中继已就绪 wss://$domain"
+  # 仅首次通过健康检查时在终端显示凭据，重跑和重定向都不输出密钥。
+  if [ "$first" = 1 ]; then (set -C; : > .ready); fi
   shortcut="$HOME/.local/bin/tenon-relay"
   tool="$dir/deploy/tenon-relay"
   mkdir -p "$HOME/.local/bin"
   if [ ! -e "$shortcut" ] && [ ! -L "$shortcut" ]; then ln -s "$tool" "$shortcut"; fi
-  if [ "$(command -v tenon-relay || :)" = "$shortcut" ] && [ "$(readlink "$shortcut" || :)" = "$tool" ]; then tool=tenon-relay; fi
-  echo "需要新的接入凭据时执行 $tool invite"
-  if [ -t 1 ]; then compose exec -T relay node dist/invite.js --bootstrap
-  else echo "输出没有连接终端，已跳过初始凭据。请在私有终端运行邀请命令。"; fi
+  if [ "$(readlink "$shortcut" || :)" = "$tool" ]; then
+    tool="$shortcut"
+    if [ "$(command -v tenon-relay || :)" = "$shortcut" ]; then tool=tenon-relay; fi
+  fi
+  printf '\n✓ Tenon 中继部署成功\n\n中继地址    wss://%s\n' "$domain"
+  result=0
+  if [ "$first" = 1 ] && [ -t 1 ]; then
+    ./deploy/tenon-relay admin
+    printf '\n── 连接你的电脑 ──\n\n'
+    if ! compose exec -T relay node dist/invite.js --bootstrap; then
+      echo "首次接入凭据未生成，请检查管理服务后用下方命令重新生成。" >&2
+      result=1
+    fi
+  else
+    ./deploy/tenon-relay admin --url-only
+    if [ "$first" = 1 ]; then echo "输出没有连接终端，已跳过初始凭据。请在服务器的私有终端运行下方命令。"; fi
+  fi
+  printf '\n── 常用命令 ──\n\n'
+  printf '查看管理后台及密钥    %s admin\n生成新的接入凭据      %s invite\n' "$tool" "$tool"
+  return "$result"
 }
 install_relay "$@"

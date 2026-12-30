@@ -27,7 +27,8 @@ if (import.meta.main) {
   try {
     const result = await invite(process.env, process.argv[2] === "--bootstrap");
     if (result) {
-      console.log("请在 10 分钟内将下行粘贴到 Tenon 的中继配置。仅可领取一次，请勿公开。");
+      console.log("一次性接入凭据（10 分钟有效，请勿公开）");
+      console.log("请在被连接的电脑上打开 Tenon 的“设置中继”，选择“粘贴接入凭据或备份”，只粘贴下一行。");
       console.log(result);
     } else console.log("已有初始接入凭据，需要新的凭据请执行 tenon-relay invite。");
   } catch (error) {
