@@ -79,6 +79,24 @@ it("首次签发失败时保留管理方式，提示用 invite 重新生成", ()
   expect(run("tenon-relay invite", true).stdout).toContain("manual-claim");
 });
 
+it("管理地址和密钥兼容 Compose 配置的引号与行尾注释，重跑不显示密钥", () => {
+  const { install, config, token, run } = installer();
+  expect(install().status).toBe(0);
+  const key = token();
+  writeFileSync(config, readFileSync(config, "utf8")
+    .replace("PUBLIC_ADMIN=1", "PUBLIC_ADMIN=0 # 仅本机")
+    .replace("ADMIN_PORT=8790", 'ADMIN_PORT = "9876" # 本机端口')
+    .replace(key, "'" + key + "' # 管理员"));
+  const again = install(true);
+  expect(again.status).toBe(0);
+  expect(again.stdout).toContain("http://127.0.0.1:9876/");
+  expect(again.stdout.includes(key)).toBe(false);
+  const admin = run("tenon-relay admin", true);
+  expect(admin.status).toBe(0);
+  expect(admin.stdout.split(/\r?\n/).includes("管理员密钥  " + key)).toBe(true);
+  expect(admin.stdout).not.toContain("https://relay.example.com");
+});
+
 it("首次安装在终端分开显示管理员密钥与接入凭据，重跑不重复，admin 可私下查看", () => {
   const { config, token, install, run } = installer();
   const first = install(true);
