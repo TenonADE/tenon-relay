@@ -42,6 +42,9 @@ install_relay() {
         tar -xzf "$stage/source.tgz" --strip-components=1 -C "$src" ;;
     esac
     [ -f "$src/deploy/compose.https.yaml" ] && [ -f "$src/src/invite.ts" ] || fail "中继源码缺少一行部署支持。"
+    # Docker COPY 的文件归 root，运行服务的 node 用户仍须能读这些非私密文件。
+    chmod -R a+rX "$src/admin"
+    chmod 644 "$src/package.json" "$src/LICENSE" "$src/NOTICE" "$src/deploy/Caddyfile.auto"
     # 只在全新安装时生成。密钥不出现在外部命令的参数、终端和构建上下文中。
     set +x
     admin=$(openssl rand -hex 32)
