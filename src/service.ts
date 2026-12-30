@@ -9,6 +9,7 @@ export interface ServiceOptions {
   publicAdmin?: boolean;
   adminToken: string;
   ordinaryMonthly: number | null;
+  autoMonthly?: number | null;
   ordinaryRate: number;
 }
 type Host = { hash?: string; route: string; ws: WebSocket; key: number; last: string };
@@ -18,7 +19,7 @@ type Pipe = {
 
 /** 身份校验后在主机控制连接上告知档位，客户端不能选择数据中转档位。 */
 export async function managedService(options: ServiceOptions) {
-  const ledger = new Ledger(options.database, options.ordinaryMonthly);
+  const ledger = new Ledger(options.database, options.ordinaryMonthly, Date.now, options.autoMonthly);
   const hosts = new Set<Host>();
   const pipes = new Set<Pipe>();
   const buckets = new Map<string, { at: number; credit: number }>();
@@ -28,7 +29,7 @@ export async function managedService(options: ServiceOptions) {
   });
   function report() {
     const view = ledger.report();
-    return { keys: view.keys.map(k => ({ ...k, ...count(k.id) })), ordinary: { ...view.ordinary, ...count(0) } };
+    return { autoIssue: view.autoIssue, keys: view.keys.map(k => ({ ...k, ...count(k.id) })), ordinary: { ...view.ordinary, ...count(0) } };
   }
   function notify(host: Host, key: number, status: Registration) {
     host.key = key;
@@ -70,6 +71,7 @@ export async function managedService(options: ServiceOptions) {
   return {
     adminPort: admin.port,
     publicAdmin: options.publicAdmin === false ? undefined : admin.handle,
+    enroll: (secret: string, code: string) => ledger.enroll(secret, code),
     register(route: string, hash: string | undefined, ws: WebSocket) {
       const host: Host = { route, hash, ws, key: 0, last: "" };
       hosts.add(host);

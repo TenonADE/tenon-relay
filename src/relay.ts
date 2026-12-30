@@ -96,6 +96,7 @@ export async function startRelay(options: RelayOptions) {
   const waiting = new Map<string, (other?: WebSocket) => void>();
   const clientCounts = new Map<string, number>();
   const attempts = new Map<string, number>();
+  const enrollments = new Map<string, number>();
   // 信令登记需要长期待命，给手机和健康检查保留连接额度。
   const registeredByIp = new Map<string, number>();
   const sha256 = (text: string) => createHash("sha256").update(text).digest();
@@ -108,6 +109,25 @@ export async function startRelay(options: RelayOptions) {
 
   const server = createServer({ keepAlive: true, keepAliveInitialDelay: 30_000 }, (req, res) => {
     const path = req.url?.split("?", 1)[0] ?? "";
+    if (service && req.url === "/enroll" && req.method === "POST") {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Type", "text/plain");
+      const secure = options.trustProxy ? req.headers["x-forwarded-proto"] === "https"
+        : ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "");
+      if (!secure) return res.writeHead(403).end();
+      const ip = clientIp(req);
+      const count = (enrollments.get(ip) ?? 0) + 1;
+      if (count > 10 || (!enrollments.has(ip) && enrollments.size >= 10000)) return res.writeHead(429).end();
+      enrollments.set(ip, count);
+      const match = /^Tenon-Relay claim="([\w-]{32}|)", secret="([\w-]{43})"$/.exec(req.headers.authorization ?? "");
+      if (!match) return res.writeHead(400).end();
+      try {
+        const token = service.enroll(match[2]!, match[1]!);
+        return token ? res.writeHead(200).end(token) : res.writeHead(403).end();
+      } catch {
+        return res.writeHead(503).end();
+      }
+    }
     if (service?.publicAdmin && (path === "/admin" || path.startsWith("/admin/"))) {
       if (!options.trustProxy || req.headers["x-forwarded-proto"] !== "https") {
         res.writeHead(403).end("HTTPS required");
@@ -326,7 +346,7 @@ export async function startRelay(options: RelayOptions) {
       host.ws.ping();
     }
   }, heartbeatMs);
-  const attemptsReset = setInterval(() => attempts.clear(), 60_000);
+  const attemptsReset = setInterval(() => { attempts.clear(); enrollments.clear(); }, 60_000);
 
   let closing: Promise<void> | undefined;
   async function shutdown() {

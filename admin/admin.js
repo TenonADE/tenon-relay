@@ -2,6 +2,7 @@ const el = id => document.getElementById(id);
 const labels = { active: "有效", disabled: "已停用", expired: "已到期", exhausted: "额度用尽" };
 const GiB = 2 ** 30;
 let auth = "", rows = [], selected, changePending = false, cursor = 0;
+let issuePolicy;
 
 function element(tag, text) {
   const node = document.createElement(tag);
@@ -87,8 +88,14 @@ async function api(path, body) {
 async function refresh() {
   const version = ++cursor;
   try {
-    const { keys, ordinary } = await api("");
+    const { keys, ordinary, autoIssue } = await api("");
     if (cursor !== version) return;
+    issuePolicy = autoIssue;
+    el("auto").setAttribute("aria-checked", String(autoIssue.enabled));
+    el("auto").textContent = autoIssue.enabled ? "已开启" : "已关闭";
+    el("autoUsage").textContent = "已签发 " + autoIssue.count + " 把 · 本月 " + bytes(autoIssue.used) +
+      (autoIssue.budget ? " / " + bytes(autoIssue.budget) : "") +
+      " · 新密钥每月 " + (autoIssue.monthly ? bytes(autoIssue.monthly) : "不限");
     rows = keys;
     const sum = key => keys.reduce((n, row) => n + row[key], 0);
     const valid = keys.filter(key => key.state === "active").length;
@@ -172,6 +179,30 @@ el("signIn").onsubmit = async event => {
   await refresh();
 };
 el("logout").onclick = logout;
+async function updateIssuance(enabled, monthly) {
+  if (changePending) return;
+  changePending = true;
+  try {
+    await api("/auto-issue", { enabled, monthly });
+    await refresh();
+  } catch (err) {
+    el("alert").textContent = err.message;
+  } finally { changePending = false; }
+}
+el("auto").onclick = () => {
+  if (!issuePolicy.enabled && !confirm("所有新接入的电脑都能领取完整中继密钥，会占用服务器流量。确认开启？")) return;
+  updateIssuance(!issuePolicy.enabled, issuePolicy.monthly);
+};
+el("autoLimit").onclick = () => {
+  const value = prompt("仅影响接下来自动签发的密钥。每月额度（GiB），留空不限。", issuePolicy.monthly ? String(issuePolicy.monthly / GiB) : "");
+  if (value === null) return;
+  const monthly = value.trim() ? Math.round(Number(value) * GiB) : null;
+  if (monthly !== null && (!Number.isSafeInteger(monthly) || monthly <= 0)) {
+    el("alert").textContent = "请输入大于 0 的月额度，留空不限。";
+    return;
+  }
+  updateIssuance(issuePolicy.enabled, monthly);
+};
 el("add").onclick = () => editKey(null);
 el("query").oninput = showKeys;
 el("editor").onsubmit = event => { event.preventDefault(); save(selected ? "policy" : ""); };

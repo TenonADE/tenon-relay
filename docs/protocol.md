@@ -146,3 +146,15 @@ relay 按下面的顺序得到 `publicAddress`，每次登记时查一次：
 主机 token 留空表示普通登记。校验路由归属后，registered 可以含 tier、keyStatus、remainingBytes 和 renewsAt；额度、状态改变会再次通知。incoming.channel 为 signal、ordinary 或 full。主机只接受本机已请求完整且服务端确认的完整档位，普通档不能凭客户端自报升级。到期、用尽、停用或换发时重建业务通道，不撤销设备配对。
 
 /signal 的子协议和路由同 /client，通过新的 /data 连接完成一次协商。只允许设备握手及 OpenDirectChannel 一问一答，首帧可为 01 00 或 01 01，信令不计入中转。旧版 /assist 仍严格限制为 01 00。普通和完整中转均不提供 TURN。
+
+### 领取完整中继密钥
+
+管理模式下，主机在登记前可向同域 HTTPS `POST /enroll`，不跟随跳转。无代理时仅接受回环连接。令牌和路由秘密不得放在 URL、日志或客户端邀请里。授权头格式为
+
+```http
+Authorization: Tenon-Relay claim="<一次性领取码或空串>", secret="<43 字符路由密钥>"
+```
+
+空领取码需要管理员开启自动签发，非空时为部署者提供的 32 字符一次性码。路由由服务端根据密钥计算。领取成功返回 200、`Cache-Control: no-store` 和纯文本 32 字符密钥。首次成功登记前，仅同一路由可在有效期内重试丢失的响应。登记或停用、换发后不可再次领取。自动领取重试窗口为 10 分钟，部署凭据从签发起 10 分钟有效。无资格返回 403，格式错误 400，每 IP 每分钟超过 10 次返回 429。自动领取失败允许基础登记。
+
+管理员用 Bearer 凭据和 JSON 请求 `POST /api/keys/auto-issue`，提交 `{"enabled":true,"monthly":null}`，monthly 为每把新密钥的 UTC 月额度字节数，null 表示不限。公网入口加 `/admin` 前缀。关闭不影响已有密钥。仅本机管理端接受 `POST /api/keys/invite`，正文 `{}` 返回 `{code,expires}`（毫秒时间戳），带 `{"bootstrap":true}` 仅首次初始化可用，重复请求返回 409。
